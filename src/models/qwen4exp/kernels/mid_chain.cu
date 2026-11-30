@@ -75,11 +75,13 @@ __device__ __forceinline__ void m_tile(const MP& p, const MPerm& L, int tile, co
 }
 // tile k of this CTA (k < ns: issued at the start) into slot k % ns
 __device__ __forceinline__ void m_fill(const MP& p, MPerm& P, const PSplit& ps, int k, char* sm) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     const uint8_t* s; int by, ty, no, r0; float* y;
     m_tile(p, P, ps.tile(k), s, by, ty, y, no, r0);
     const int sl = k % P.geo.ns;
     mbar_expect_tx(&P.slot[sl], by);
     bulk_w2s(sm + (size_t) sl * P.geo.slotb, s, by, &P.slot[sl]);
+#endif
 }
 
 __device__ __forceinline__ void stamp_at(const MP& p, int b, int pt) {

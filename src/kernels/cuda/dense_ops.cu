@@ -368,10 +368,18 @@ __global__ void __launch_bounds__(128) f32_rows_dot_kernel(const float* __restri
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES - its
 // bf16_gdn_gating_proj_gemm_mma fuses the same gating into the a/b projection's epilogue over a split K.
 constexpr int GP_AHEAD = 1;   // K / GP_S must be a multiple of 32 GP_AHEAD
+#if BASALT_CUDA_CC >= 90
 constexpr int GP_S = 8, GP_TT = 64;
+#else
+constexpr int GP_S = 1, GP_TT = 64;
+#endif
 // In: FP32 x (two BF16 terms) or BF16 x (exact: one term); GP_HV the value heads (48 or 32)
 template <class In, int GP_HV>
+#if BASALT_CUDA_CC >= 90
 __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
+#else
+__global__ void __launch_bounds__(128)
+#endif
     gdn_gating_proj_kernel(const In* __restrict__ x, const uint16_t* __restrict__ w, const float* __restrict__ dt,
                            const float* __restrict__ ssm_a, float* __restrict__ gate, float* __restrict__ beta, int64_t T,
                            int64_t K) {
@@ -459,6 +467,7 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
         *reinterpret_cast<float2*>(part + (warp * 16 + g) * GP_LD + 8 * j + 2 * c) = make_float2(acc[j][0], acc[j][1]);
         *reinterpret_cast<float2*>(part + (warp * 16 + g + 8) * GP_LD + 8 * j + 2 * c) = make_float2(acc[j][2], acc[j][3]);
     }
+#if BASALT_CUDA_CC >= 90
     cg::cluster_group cluster = cg::this_cluster();
     cluster.sync();
     const float* remote[GP_S];
@@ -476,6 +485,19 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
         beta[t * GP_HV + h] = 1.0f / (1.0f + __expf(-b));
     }
     cluster.sync();   // no block leaves while another still reads its partial sums
+#else
+    __syncthreads();
+    for (int idx = tid; idx < GP_TT * GP_HV; idx += 128) {
+        const int tl = idx / GP_HV, h = idx % GP_HV;
+        const int64_t t = tile0 + tl;
+        if (t >= T) continue;
+        const float a = part[tl * GP_LD + h];
+        const float b = part[tl * GP_LD + GP_HV + h];
+        const float v = a + dt[h];
+        gate[t * GP_HV + h] = (v > 20.0f ? v : log1pf(__expf(v))) * ssm_a[h];
+        beta[t * GP_HV + h] = 1.0f / (1.0f + __expf(-b));
+    }
+#endif
 }
 
 // Block (row t, head j): j < n_head a query head, else a key/value head; one thread per head dim.

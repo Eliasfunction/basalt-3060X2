@@ -48,15 +48,63 @@ __device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
 }
 
+__device__ __forceinline__ unsigned ue4m3_to_f16x2(unsigned byte) {
+    const __half_raw h = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) (byte & 0x7Fu), __NV_E4M3);
+    return (unsigned) h.x | ((unsigned) h.x << 16);
+}
+__device__ __forceinline__ unsigned hmul2_bits(unsigned a, unsigned b) {
+    __half2 ha = *reinterpret_cast<const __half2*>(&a);
+    __half2 hb = *reinterpret_cast<const __half2*>(&b);
+    __half2 hc = __hmul2(ha, hb);
+    return *reinterpret_cast<const unsigned*>(&hc);
+}
+__device__ __forceinline__ void e2m1x8_to_f16x2_scaled(unsigned w, unsigned sc_h2, unsigned (&d)[4]) {
+    constexpr uint16_t kMag[8] = {0x0000u, 0x3800u, 0x3c00u, 0x3e00u, 0x4000u, 0x4200u, 0x4400u, 0x4600u};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const unsigned b = (w >> (8 * i)) & 0xFFu;
+        const unsigned lo = ((b & 8u) << 12) | kMag[b & 7u];
+        const unsigned hi = (((b >> 4) & 8u) << 12) | kMag[(b >> 4) & 7u];
+        d[i] = hmul2_bits(lo | (hi << 16), sc_h2);
+    }
+}
 // c += A (16 tokens x 64 values, E2M1 with a UE4M3 scale per 16) * B (64 x 8 weight rows, same format)
 __device__ __forceinline__ void mma_fp4(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                         unsigned sfb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     constexpr unsigned short kId = 0;
     asm volatile("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "h"(kId), "h"(kId),
                    "r"(sfb), "h"(kId), "h"(kId));
+#else
+    const int lane = threadIdx.x & 31, group = lane >> 2, tig = lane & 3;
+    const unsigned sfa0_w = __shfl_sync(0xffffffffu, sfa, (group << 2) | 0);
+    const unsigned sfa1_w = __shfl_sync(0xffffffffu, sfa, (group << 2) | 1);
+    const int sh0 = 8 * (tig >> 1);
+    const int sh1 = 8 * (2 + (tig >> 1));
+    unsigned a0d[4], a1d[4], b0d[4];
+    e2m1x8_to_f16x2_scaled(a[0], ue4m3_to_f16x2((sfa0_w >> sh0) & 0xFFu), a0d);
+    e2m1x8_to_f16x2_scaled(a[1], ue4m3_to_f16x2((sfa1_w >> sh0) & 0xFFu), a1d);
+    e2m1x8_to_f16x2_scaled(b0,   ue4m3_to_f16x2((sfb    >> sh0) & 0xFFu), b0d);
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0d[0]), "r"(a1d[0]), "r"(a0d[1]), "r"(a1d[1]), "r"(b0d[0]), "r"(b0d[1]));
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0d[2]), "r"(a1d[2]), "r"(a0d[3]), "r"(a1d[3]), "r"(b0d[2]), "r"(b0d[3]));
+    unsigned a2d[4], a3d[4], b1d[4];
+    e2m1x8_to_f16x2_scaled(a[2], ue4m3_to_f16x2((sfa0_w >> sh1) & 0xFFu), a2d);
+    e2m1x8_to_f16x2_scaled(a[3], ue4m3_to_f16x2((sfa1_w >> sh1) & 0xFFu), a3d);
+    e2m1x8_to_f16x2_scaled(b1,   ue4m3_to_f16x2((sfb    >> sh1) & 0xFFu), b1d);
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a2d[0]), "r"(a3d[0]), "r"(a2d[1]), "r"(a3d[1]), "r"(b1d[0]), "r"(b1d[1]));
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a2d[2]), "r"(a3d[2]), "r"(a2d[3]), "r"(a3d[3]), "r"(b1d[2]), "r"(b1d[3]));
+#endif
 }
 
 __device__ __forceinline__ void cp_async8(void* dst, const void* src) {
@@ -130,14 +178,33 @@ __device__ __forceinline__ float e2m1_mag(unsigned c) {
     return ((m & 1u) ? 1.5f : 1.0f) * (float) (1u << ((m >> 1) - 1u));
 }
 
+__device__ __forceinline__ uint8_t f32_to_e2m1_rn(float v) {
+    const uint32_t bits = __float_as_uint(v);
+    const uint8_t sign = (uint8_t) ((bits >> 28) & 8u);
+    const float a = fabsf(v);
+    uint8_t c;
+    if (!(a > 0.25f)) c = 0u;
+    else if (a < 0.75f) c = 1u;
+    else if (a <= 1.25f) c = 2u;
+    else if (a < 1.75f) c = 3u;
+    else if (a <= 2.5f) c = 4u;
+    else if (a < 3.5f) c = 5u;
+    else if (a <= 5.0f) c = 6u;
+    else c = 7u;
+    return sign | c;
+}
 // 16 values times inv into E2M1 codes (the sub-block layout below)
 __device__ __forceinline__ void e2m1_block(const float* x, float inv, uint32_t* w) {
     w[0] = w[1] = 0;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         unsigned short c;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
         asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
             : "=h"(c) : "f"(x[j] * inv), "f"(x[j + 8] * inv));
+#else
+        c = (unsigned short) (f32_to_e2m1_rn(x[j] * inv) | (f32_to_e2m1_rn(x[j + 8] * inv) << 4));
+#endif
         w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
     }
 }
@@ -259,8 +326,12 @@ __global__ void quantize_kernel(const float* __restrict__ x, const int32_t* __re
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 unsigned short c;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
                 asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
                     : "=h"(c) : "f"(v[j]), "f"(v[j + 8]));
+#else
+                c = (unsigned short) (f32_to_e2m1_rn(v[j]) | (f32_to_e2m1_rn(v[j + 8]) << 4));
+#endif
                 w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
             }
         }

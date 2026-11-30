@@ -34,6 +34,7 @@ void ck(const char* what) {
     }
 }
 
+#if BASALT_CUDA_CC >= 90
 struct alignas(64) TmaDesc {
     unsigned long long w[16];
 };
@@ -412,6 +413,127 @@ void gemm_128x128_u16_kernel(const __grid_constant__ Args p) {
     }
 }
 
+#else
+constexpr int kSm86Q8BT = 64, kSm86Q8BR = 64, kSm86Q8BK = 32, kSm86Q8Ld = 48;
+struct Sm86Q8Seg {
+    const int8_t* w;
+    const __half* w_scales_t;
+    float* dst;
+    int64_t ld_dst;
+    int rows;
+    int w_sc_ld;
+    int tile0;
+};
+struct Sm86Q8Args {
+    const int8_t* a;
+    const float* a_scale;
+    Sm86Q8Seg seg[MAX_SEG];
+    int nseg, ntok, w_cols, k_blocks, a_sc_ld, tok_tiles, epi;
+};
+
+__device__ __forceinline__ void mma_s8_m16n8k32(int* d, unsigned a0, unsigned a1, unsigned a2, unsigned a3,
+                                                unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
+                 : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+                   "r"(0), "r"(0), "r"(0), "r"(0));
+}
+
+__global__ void __launch_bounds__(128, 2) gemm_q8_sm86_kernel(const Sm86Q8Args p) {
+    __shared__ __align__(16) int8_t sa[kSm86Q8BT][kSm86Q8Ld];
+    __shared__ __align__(16) int8_t sb[kSm86Q8BR][kSm86Q8Ld];
+
+    const int tile_idx = (int) blockIdx.x;
+    const int tt = tile_idx % p.tok_tiles;
+    const int rt_all = tile_idx / p.tok_tiles;
+    int si = 0;
+    while (si + 1 < p.nseg && rt_all >= p.seg[si + 1].tile0) ++si;
+    const Sm86Q8Seg& sg = p.seg[si];
+    const int t0 = tt * kSm86Q8BT;
+    const int r0 = (rt_all - sg.tile0) * kSm86Q8BR;
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int wm = warp >> 1, wn = warp & 1;
+    const int group = lane >> 2, tig = lane & 3;
+
+    float acc[2][4][4] = {};
+
+    for (int kb = 0; kb < p.k_blocks; ++kb) {
+        const int k0 = kb * 32;
+        const int row = tid >> 1, col16 = (tid & 1) << 4;
+        if (t0 + row < p.ntok)
+            *reinterpret_cast<int4*>(&sa[row][col16]) = *reinterpret_cast<const int4*>(p.a + (size_t) (t0 + row) * p.w_cols + k0 + col16);
+        else
+            *reinterpret_cast<int4*>(&sa[row][col16]) = make_int4(0, 0, 0, 0);
+        if (r0 + row < sg.rows)
+            *reinterpret_cast<int4*>(&sb[row][col16]) = *reinterpret_cast<const int4*>(sg.w + (size_t) (r0 + row) * p.w_cols + k0 + col16);
+        else
+            *reinterpret_cast<int4*>(&sb[row][col16]) = make_int4(0, 0, 0, 0);
+        __syncthreads();
+
+        unsigned af[2][4], bf[4][2];
+        float as0[2], as1[2];
+        const float* a_sc_row = p.a_scale + (size_t) kb * p.a_sc_ld;
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+            const int m0 = wm * 32 + mt * 16 + group;
+            af[mt][0] = *reinterpret_cast<const unsigned*>(&sa[m0][4 * tig]);
+            af[mt][1] = *reinterpret_cast<const unsigned*>(&sa[m0 + 8][4 * tig]);
+            af[mt][2] = *reinterpret_cast<const unsigned*>(&sa[m0][16 + 4 * tig]);
+            af[mt][3] = *reinterpret_cast<const unsigned*>(&sa[m0 + 8][16 + 4 * tig]);
+            as0[mt] = (t0 + m0 < p.ntok) ? a_sc_row[t0 + m0] : 0.0f;
+            as1[mt] = (t0 + m0 + 8 < p.ntok) ? a_sc_row[t0 + m0 + 8] : 0.0f;
+        }
+        const __half* w_sc_row = sg.w_scales_t + (size_t) kb * sg.w_sc_ld;
+        float ws0[4], ws1[4];
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int n0 = wn * 32 + nt * 8 + group;
+            bf[nt][0] = *reinterpret_cast<const unsigned*>(&sb[n0][4 * tig]);
+            bf[nt][1] = *reinterpret_cast<const unsigned*>(&sb[n0][16 + 4 * tig]);
+            const int rn = r0 + wn * 32 + nt * 8 + 2 * tig;
+            ws0[nt] = (rn < sg.rows) ? __half2float(w_sc_row[rn]) : 0.0f;
+            ws1[nt] = (rn + 1 < sg.rows) ? __half2float(w_sc_row[rn + 1]) : 0.0f;
+        }
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                int d[4];
+                mma_s8_m16n8k32(d, af[mt][0], af[mt][1], af[mt][2], af[mt][3], bf[nt][0], bf[nt][1]);
+                acc[mt][nt][0] += (float) d[0] * (as0[mt] * ws0[nt]);
+                acc[mt][nt][1] += (float) d[1] * (as0[mt] * ws1[nt]);
+                acc[mt][nt][2] += (float) d[2] * (as1[mt] * ws0[nt]);
+                acc[mt][nt][3] += (float) d[3] * (as1[mt] * ws1[nt]);
+            }
+        }
+        __syncthreads();
+    }
+
+    const bool add = (p.epi == (int) Epilogue::Add);
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+        const int tm0 = t0 + wm * 32 + mt * 16 + group;
+        const int tm1 = tm0 + 8;
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int rn = r0 + wn * 32 + nt * 8 + 2 * tig;
+            if (rn >= sg.rows) continue;
+            if (tm0 < p.ntok) {
+                float* o = sg.dst + (size_t) tm0 * sg.ld_dst + rn;
+                if (add) { o[0] += acc[mt][nt][0]; o[1] += acc[mt][nt][1]; }
+                else     { o[0]  = acc[mt][nt][0]; o[1]  = acc[mt][nt][1]; }
+            }
+            if (tm1 < p.ntok) {
+                float* o = sg.dst + (size_t) tm1 * sg.ld_dst + rn;
+                if (add) { o[0] += acc[mt][nt][2]; o[1] += acc[mt][nt][3]; }
+                else     { o[0]  = acc[mt][nt][2]; o[1]  = acc[mt][nt][3]; }
+            }
+        }
+    }
+}
+#endif  // BASALT_CUDA_CC >= 90
+
 __global__ void quantize_q8_planes_vec4_kernel(const float* __restrict__ x, int64_t rows, int64_t cols, int64_t ld,
                                                int64_t sc_ld, int8_t* __restrict__ codes, float* __restrict__ scales) {
     const int64_t nb = cols >> 5;
@@ -459,6 +581,7 @@ __global__ void transpose_scales_kernel(const uint16_t* __restrict__ src, int64_
 
 size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~size_t(15); }
 
+#if BASALT_CUDA_CC >= 90
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*,
                               const cuuint64_t*, const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave,
                               CUtensorMapSwizzle, CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
@@ -493,7 +616,9 @@ void tmap(TmaDesc* out, const void* base, int64_t rows, int64_t cols, int box_ro
     std::memcpy(out, &m, sizeof m);
 }
 
+#endif
 }  // namespace
+
 
 size_t act_bytes(int64_t rows, int64_t cols) {
     return scale_off(rows, cols) + (size_t) (cols >> 5) * (size_t) act_scale_ld(rows) * sizeof(float);
@@ -547,6 +672,35 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         basalt::log::error("basalt", "prefill q8: %d segments of %lld columns", nseg, (long long) w_cols);
         std::exit(1);
     }
+#if BASALT_CUDA_CC < 90
+    Sm86Q8Args p{};
+    p.a = static_cast<const int8_t*>(act);
+    p.a_scale = reinterpret_cast<const float*>(static_cast<const uint8_t*>(act) + scale_off(rows, w_cols));
+    int tiles = 0;
+    for (int i = 0; i < nseg; ++i) {
+        const Segment& s = seg[i];
+        if (s.rows <= 0 || s.rows % 2 != 0 || !s.w_scales_t || ((uintptr_t) s.w & 15) != 0 ||
+            ((uintptr_t) s.w_scales_t & 15) != 0 || ((uintptr_t) s.dst & 7) != 0 || s.ld_dst % 2 != 0 ||
+            s.ld_dst < s.rows) {
+            basalt::log::error("basalt", "prefill q8: segment %d: [%lld x %lld] matrix, ld %lld", i, (long long) s.rows,
+                               (long long) w_cols, (long long) s.ld_dst);
+            std::exit(1);
+        }
+        p.seg[i] = {s.w, reinterpret_cast<const __half*>(s.w_scales_t), s.dst, s.ld_dst, (int) s.rows,
+                    (int) scale_plane_ld(s.rows), tiles};
+        tiles += (int) ((s.rows + kSm86Q8BR - 1) / kSm86Q8BR);
+    }
+    p.nseg = nseg;
+    p.ntok = (int) rows;
+    p.w_cols = (int) w_cols;
+    p.k_blocks = (int) (w_cols >> 5);
+    p.a_sc_ld = (int) act_scale_ld(rows);
+    p.tok_tiles = (int) ((rows + kSm86Q8BT - 1) / kSm86Q8BT);
+    p.epi = (int) epi;
+    gemm_q8_sm86_kernel<<<(unsigned) (tiles * p.tok_tiles), 128, 0, (cudaStream_t) stream>>>(p);
+    ck("gemm");
+    return;
+#else
     static std::atomic<bool> configured[64];
     int dev = 0;
     cudaGetDevice(&dev);
@@ -598,6 +752,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         gemm_64x64_ws_kernel<<<grid, 160, smem_bytes<64, 64>(), (cudaStream_t) stream>>>(p);
     }
     ck("gemm");
+#endif
 }
 
 void gemm(const int8_t* w, const uint16_t* w_scales_t, int64_t w_rows, int64_t w_cols, const void* act, int64_t rows,

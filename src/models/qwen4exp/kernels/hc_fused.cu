@@ -187,6 +187,7 @@ static_assert(offsetof(HcLaunch, tm) % 64 == 0, "the TMA descriptors must sit on
 
 // ---------------------------------------------------------------- primitives
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
+#if BASALT_CUDA_CC >= 90
 __device__ __forceinline__ void mbar_init(uint64_t* bar, unsigned count) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(bar)), "r"(count) : "memory");
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
@@ -1141,6 +1142,10 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
         }
     }
 }
+#else
+constexpr int G8 = 32;
+__global__ void hc_fused_kernel(const __grid_constant__ HcLaunch) {}
+#endif  // BASALT_CUDA_CC >= 90
 
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
 using KernelFn = void (*)(HcLaunch);
@@ -1451,6 +1456,11 @@ struct CnMaps {
 };
 // The tensor maps of a read's 8-bit matrices; false when one failed.
 bool cn_maps(const HcFusedArgs& h, CUtensorMap* tm) {
+#if BASALT_CUDA_CC < 90
+    (void) h; (void) tm;
+    return false;
+#else
+
     static std::mutex mu;
     static std::unordered_map<const void*, CnMaps> cache;
     std::lock_guard<std::mutex> lk(mu);
@@ -1472,8 +1482,9 @@ bool cn_maps(const HcFusedArgs& h, CUtensorMap* tm) {
     }
     std::copy(it->second.tm, it->second.tm + 6, tm);
     return it->second.ok;
-}
 
+#endif
+}
 
 void hc_fused_read(const HcFusedArgs& a, void* stream) {
     const DevInfo& d = dev_info();
