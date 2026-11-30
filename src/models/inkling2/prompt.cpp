@@ -147,7 +147,7 @@ struct Lane {
     int device = 0;
     Bufs b;
     void* mem = nullptr;
-    mmq::Context mmq;
+    std::unique_ptr<mmq::Context> mmq;
     cudaStream_t stream = nullptr;
     cudaEvent_t hand = nullptr;   // behind the card's half of a crossing
     // a spill's card: the staging's copies run on `copy` while the visit before computes; `freed` follows the last spilled
@@ -167,6 +167,7 @@ public:
         for (int i = lanes() - 1; i >= 0; --i) {
             Lane& k = lane_[i];
             cudaSetDevice(k.device);
+            k.mmq.reset();
             if (k.hand) cudaEventDestroy(k.hand);
             if (k.freed) cudaEventDestroy(k.freed);
             if (k.staged) cudaEventDestroy(k.staged);
@@ -321,6 +322,7 @@ public:
                               kPromptChunk);
         if (w != WideOpen::Wide) return w;
         chunk_ = kWidePromptChunk;
+        lane().mmq = std::make_unique<mmq::Context>();
         carve_lane();
         return w;
     }
@@ -627,7 +629,7 @@ private:
             ps.pos3 = reinterpret_cast<int32_t*>(b().rlog);
             ps.bounds = b().dbounds;
             ps.ident = b().ident;
-            ds_->commit_prompt(b().pos, rows, lane().mmq, ps, strm());
+            ds_->commit_prompt(b().pos, rows, *lane().mmq, ps, strm());
         }
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) {
@@ -872,7 +874,7 @@ private:
         p.dst = b().gu;
         p.ld_dst = 2 * F;
         if (!staged_ready(w)) return false;
-        lane().mmq.run(p, strm());
+        lane().mmq->run(p, strm());
         // an NVFP4 expert's {s_gate, s_up, s_down, 0} tail is read in its blob
         const bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, F);
         mmq::SwigluForm form;
@@ -892,7 +894,7 @@ private:
         d.ids = b().dst;
         d.dst = b().gu;
         d.ld_dst = E;
-        lane().mmq.run(d, strm());
+        lane().mmq->run(d, strm());
         if (w.slot_map && !staging_read()) return false;
         moe_combine(b().gu, b().rw, rows, k, b().moe, strm(), b().ids);
         return true;

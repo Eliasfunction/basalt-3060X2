@@ -839,7 +839,7 @@ uint64_t InklingModel::peer_room(size_t) const { return peer_->room(); }
 model::PeerSpec InklingModel::peer_spec() const {
     model::PeerSpec s;
     s.deal = model::PeerDeal::Experts;
-    for (const auto& [l, e] : spill_order_) s.unit.push_back((layers_[(size_t) l].expert_stride + 255) / 256 * 256);
+    for (const auto& [l, e] : spill_order_) s.unit.push_back(peer_stride(l));
     s.reserve = prompt_bytes(pack_.geo) + kPeerSpare;
     return s;
 }
