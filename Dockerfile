@@ -41,6 +41,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
+                libavformat60 libavcodec60 libavutil58 libswscale7 \
         ca-certificates curl python3 \
     && rm -rf /var/lib/apt/lists/*
 
