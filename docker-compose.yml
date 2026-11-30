@@ -1,0 +1,133 @@
+services:
+  basalt:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        CUDA_TAG: "13.0.3"
+        CUDA_ARCH: "86"
+        BASALT_MODELS: "all"
+    image: basalt:sm86
+    container_name: basalt
+    restart: unless-stopped
+    ipc: host
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    ports:
+      - "${BASALT_PORT:-8080}:8080"
+    volumes:
+      - ${MODELS_DIR:-/mnt2/adamant/models}:/models:ro
+      - ./basalt_config.json:/data/basalt_config.json:ro
+      - ./cache:/data/.cache/basalt
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+      - API_KEY=${API_KEY:-}
+      - MODEL=${MODEL:-Qwen3.8-FN-NVFP4-DQ8}
+      - MODEL_ALIAS=${MODEL_ALIAS:-qwen3.8-flash-next}
+      - GPU_MODE=${GPU_MODE:-peer}
+      - GPU_SHARE=${GPU_SHARE:-}
+      - MAX_LEN=${MAX_LEN:-262144}
+      - PARALLEL=${PARALLEL:-2}
+      - KV_RESIDENT=${KV_RESIDENT:-32768}
+      - KV_CACHE=${KV_CACHE:-int8}
+      - SPEC=${SPEC:-MTP}
+      - DRAFT_TOKENS=${DRAFT_TOKENS:-7}
+      - VISION=${VISION:-ON}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        python3 -c '
+        import json, os
+
+        def env_clean(name, default=""):
+            v = os.environ.get(name, default)
+            if "#" in v:
+                v = v.split("#", 1)[0]
+            return v.strip()
+
+        m = env_clean("MODEL", "Qwen3.8-FN-NVFP4-DQ8")
+        if not m.endswith(".basalt"):
+            m += ".basalt"
+        alias = env_clean("MODEL_ALIAS", "")
+        gpu_mode = env_clean("GPU_MODE", "peer").lower()
+        gpu_share = env_clean("GPU_SHARE", "")
+        par = int(env_clean("PARALLEL", "2") or "2")
+        max_len = int(env_clean("MAX_LEN", "262144") or "262144")
+        kv_res = int(env_clean("KV_RESIDENT", "0") or "0")
+        kv_cache = env_clean("KV_CACHE", "int8").lower()
+        spec_mode = env_clean("SPEC", "MTP").upper()
+        draft_toks = int(env_clean("DRAFT_TOKENS", "7") or "0")
+        vision_raw = env_clean("VISION", "ON").upper()
+
+        with open("/data/basalt_config.json") as f:
+            cfg = json.load(f)
+
+        mdl = cfg["models"][0]
+        eng = cfg.setdefault("engine", {})
+
+        mdl["model"] = "/models/" + m
+        if alias:
+            mdl["alias"] = alias
+        if gpu_mode:
+            mdl["gpu-mode"] = gpu_mode
+        if gpu_share:
+            mdl["gpu-share"] = gpu_share
+        else:
+            mdl.pop("gpu-share", None)
+        mdl["parallel"] = par
+        mdl["max-context"] = max_len
+        if kv_cache:
+            mdl["kv"] = kv_cache
+
+        is_qwen_fn = "qwen3.8-fn" in m.lower() or "flash-next" in m.lower()
+        is_qwen_27b = "27b" in m.lower() or "qwen35" in m.lower()
+        if not is_qwen_fn:
+            # Drop Qwen3.8-Flash-Next-specific engine flags for other architectures
+            for k in ("resident-experts", "expert-profile-save", "prefill", "peer-reserve-mib", "expert-cache"):
+                eng.pop(k, None)
+        if (is_qwen_fn or is_qwen_27b) and kv_res > 0:
+            eng["kv-resident"] = kv_res
+        else:
+            eng.pop("kv-resident", None)
+
+        if spec_mode in ("OFF", "NONE", "0", "FALSE"):
+            eng["spec"] = 0
+        elif draft_toks > 0:
+            eng["spec"] = draft_toks + 1
+        else:
+            eng.pop("spec", None)
+
+        if vision_raw in ("ON", "TRUE", "1", "DYNAMIC"):
+            mdl["vision"] = "dynamic"
+        elif vision_raw in ("GPU", "CPU"):
+            mdl["vision"] = vision_raw.lower()
+        else:
+            mdl.pop("vision", None)
+
+        with open("/tmp/basalt_config.json", "w") as f:
+            json.dump(cfg, f, indent=2)
+
+        alias_str = mdl.get("alias", "-")
+        print(
+            f"[entrypoint] model=/models/{m} alias={alias_str} gpu-mode={gpu_mode} parallel={par} "
+            f"max-context={max_len} kv={kv_cache} spec={spec_mode}(win={eng.get("spec", "default")}) "
+            f"vision={mdl.get("vision", "off")}",
+            flush=True,
+        )
+        '
+        CLEAN_KEY=$(printf '%s' "$$API_KEY" | sed 's/#.*//' | tr -d '[:space:]')
+        if [ -n "$$CLEAN_KEY" ]; then
+          exec /opt/basalt/bin/basalt serve --config /tmp/basalt_config.json --host 0.0.0.0 --api-key "$$CLEAN_KEY"
+        else
+          exec /opt/basalt/bin/basalt serve --config /tmp/basalt_config.json --host 0.0.0.0
+        fi
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

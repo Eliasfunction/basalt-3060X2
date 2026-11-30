@@ -1,0 +1,155 @@
+# Basalt for 2× NVIDIA RTX 3060 12GB (`sm_86`, Ampere)
+
+이 저장소는 [giocom/basalt](https://github.com/giocom/basalt)를 **NVIDIA GeForce RTX 3060 12GB × 2 (`sm_86`, Ampere)** 환경에서 빌드·구동·튜닝하기 위해 포팅한 작업물입니다.
+
+---
+
+## 1. 검증 환경
+
+| 항목 | 사양 |
+| :--- | :--- |
+| **GPU** | NVIDIA GeForce RTX 3060 12GB × 2 (`sm_86`, 각 28 SM, 99 KiB opt-in shared memory, 총 24 GiB VRAM) |
+| **CPU** | Intel Core i9-10920X (Cascade Lake, AVX-512 F/DQ/BW/VL/VNNI 지원, AVX-512 VBMI 미지원) |
+| **RAM** | 125 GiB |
+| **CUDA / Driver** | CUDA 13.0.88 / Driver 615.71.09 |
+| **OS / Container** | Ubuntu + Docker (`nvidia-container-toolkit`, `CUDA 13.0.3` 베이스 이미지) |
+
+---
+
+## 2. 지금까지 진행한 주요 작업 내역 (커밋별 상세)
+
+### 2.1 Ampere (`sm_86`) 컴파일 및 커널 포팅 (`18ff62cb`)
+원본 Basalt는 Hopper(`sm_90`) / Blackwell(`sm_100` / `sm_120`) 전용 PTX·TMA·Cluster·FP4/FP8 Tensor Core 명령을 전제로 작성되어 있어, `sm_86`에서 빌드·실행할 수 있도록 아래 항목을 포팅했습니다.
+
+- **빌드 타깃 (`cmake/target_arch.cmake`)**: `CMAKE_CUDA_ARCHITECTURES=86` 지원 및 `< sm_90`에서 `BASALT_CUDA_ARCH_A=86-real` 설정.
+- **MMQ 활성화 (`src/prefill/mmq/mmq_common.cuh`)**: `__CUDA_ARCH__ == 860` 허용.
+- **PTX 소프트웨어 폴백 (`include/basalt/kernels/narrow_bf16.cuh`, `src/kernels/cuda/expert_tile.cuh`, `src/kernels/cuda/window_gemm.cuh`)**:
+  - `sm_100+` 전용 `cvt.rn.f16x2.e2m1x2`, `cvt.rn.f16x2.e4m3x2` 및 `sm_90+` 전용 `mul.rn.bf16x2`의 `sm_86` 소프트웨어 구현 추가.
+- **Hopper+ L2 프리페치 가드**: `cp.async.bulk.prefetch.L2.global` 명령을 `__CUDA_ARCH__ >= 900`로 가드 (`hy4flash`, `inkling2`, `qwen4exp`).
+- **Cluster-free `sm_86` 경로**: `src/kernels/cuda/dense_ops.cu`, `src/kernels/cuda/gdn_window.cu`, `src/models/inkling2/kernels/attn.cu`, `src/models/deepseek41/kernels/attn_index.cu`.
+- **TMA 전용 커널 가드**: `hc_fused.cu`, `mid_chain.cu`, `attn_chain_kernel.cuh`.
+- **Ampere Tensor Core 프리필 GEMM 구현**:
+  - `src/prefill/fp8_gemm.cu`, `src/prefill/q8_gemm.cu`, `src/prefill/fp4_dense.cu`, `src/prefill/moe_mxfp8.cu`, `src/prefill/moe_fp4.cu`에 `m16n8k16`(FP16) / `m16n8k32`(INT8) Ampere Tensor Core 경로 추가.
+- **Qwen3.8-FN 프리필 MMQ 우선 선택 (`src/models/qwen4exp/prefill/experts.hpp`)**:
+  - `BASALT_CUDA_CC < 100`에서 소프트웨어 에뮬레이션 `moe_fp4`(~2.4 TFLOP/s) 대신 네이티브 INT8 Tensor Core `MMQ`(~17.4 TFLOP/s) 사용.
+
+### 2.2 CUDA Graph 캡처 및 `sm_90+` 호스트 디스패처 정리 (`67134a7c`)
+- **오류 해결**: CUDA Graph 캡처 중 `gdn_window: scratch alloc failed` 및 런타임 `verify: layer 0 never rang (unspecified launch failure)`.
+- `src/kernels/cuda/gdn_window.cu`의 동적 `cudaMalloc`을 정적 `__device__` 버퍼 + `cudaGetSymbolAddress`로 교체해 CUDA Graph 캡처 안전성 확보.
+- `dense_tc.cu`, `dec_moe_host.cuh`, `iq_kernels.cu`에서 `sm_90+` 전용 `__trap()` 커널을 호출하는 호스트 디스패처를 `BASALT_CUDA_CC < 90`에서 비활성화.
+
+### 2.3 Docker 컨테이너화 및 `.env` 기반 멀티 모델 구성 (`912c5cb1`, `docker-compose.yml`, `basalt_config.json`)
+- `Dockerfile` 기본값을 `CUDA_TAG=13.0.3`, `CUDA_ARCH=86`으로 설정.
+- `docker-compose.yml` 엔트리포인트에서 `.env` 변수(`API_KEY`, `MODEL`, `MODEL_ALIAS`, `GPU_MODE`, `GPU_SHARE`, `MAX_LEN`, `PARALLEL`, `KV_RESIDENT`, `KV_CACHE`, `SPEC`, `DRAFT_TOKENS`, `VISION`)를 읽어 `/tmp/basalt_config.json`을 동적 생성하고 `basalt serve` 실행.
+- 모델 아키텍처에 따라 불필요한 엔진 옵션(예: Inkling-2-Mini에서의 `kv-resident`/`resident-experts` 등)을 자동 정리.
+- `VISION=ON` 시 GPU 동적 로딩(`"vision": "dynamic"`) 적용.
+
+### 2.4 긴 프롬프트 `!!!!` 반복 출력 버그 수정 (`06915513`)
+- **원인**: `qwen4exp`의 `layout.cpp`에서 `fp4_every_layer()`/`fp4_pack()`이 `T >= 1024`용 MMQ 버퍼 크기를 1023 토큰으로 축소했으나, 실제 `sm_86` 프리필(`experts.hpp`)은 `T >= 1024`에서 MMQ를 실행해 버퍼가 덮어쓰여짐.
+- **수정**: `BASALT_CUDA_CC < 100` 조건을 `layout.cpp`에도 일치시켜 MMQ 버퍼가 정상 할당되도록 수정.
+
+### 2.5 Layer 19 검증 타임아웃(SM-pinning 데드락) 수정 (`56730eb4`)
+- **원인**: 28 SM 규모의 RTX 3060에서 `verify_kernels.cu`의 `gdn_commit_lazy_kernel`이 L2 prefetch를 위해 `cpu_seen`을 스핀 대기하면서 모든 SM을 점유해 후속 `dec_moe_combine_kernel`이 스케줄링되지 못함. 또한 `dec_moe_combine_kernel` 내부에서도 블록 간 `cpu_seen` 스핀 대기가 발생.
+- **수정**:
+  - `< sm_90`에서 `gdn_commit_lazy_kernel`의 L2 prefetch 스핀 대기 생략.
+  - `dec_moe_combine_kernel`의 모든 블록이 `*cpu_done >= ring`을 직접 대기하도록 변경해 블록 간 데드락 원천 제거.
+
+### 2.6 CPU 전문가 AVX-512 VNNI 활성화 (`90504ef2`)
+- **원인**: Cascade Lake(i9-10920X)는 `AVX-512 VNNI`를 지원하지만 `AVX-512 VBMI`가 없어 기존 코드가 `AVX-2`로 폴백됨.
+- **수정**: `CMakeLists.txt`, `expert_layout.hpp/.cpp`, `native_expert.cpp`에 `cpu_avx512_vnni_ok()` 및 `-mavx512vbmi` 없는 `_isa_avx512_vnni_flags`를 추가해 `nvfp4_avx512.cpp`를 Cascade Lake에서도 네이티브 AVX-512 VNNI로 실행.
+
+### 2.7 Inkling-2-Mini 긴 프롬프트 60초 워치독 타임아웃 해결 & 18배 프리필 가속 (`59c60ce5`, `15bbfa4a`, `d3b5fd61`)
+- **원인 1 (프리필 지연)**: `Inkling-2-Mini`의 20/24 레이어(루프 방문 40/44회)가 NVFP4 전문가인데, `src/models/inkling2/prompt.cpp`의 `fp4_shape()`가 `sm_86`에서도 `true`를 반환해 소프트웨어 에뮬레이션 `moe_fp4.cu`(~68 tok/s)를 타면서 `pp=8280` 요청이 60초 워치독 타임아웃에 걸림.
+  - **수정 (`59c60ce5`)**: `BASALT_CUDA_CC < 100`에서 `fp4_shape()`가 `false`를 반환하도록 변경해 네이티브 INT8 Tensor Core `mmq_nvfp4` 사용. 나머지 4개 MXFP8 레이어용 `src/prefill/moe_mxfp8.cu`도 4×4 루프 밖으로 E4M3 디코딩/스케일 셔플을 호이스팅.
+- **원인 2 (`gpu-mode=peer` + MMQ 출력 깨짐)**:
+  - `src/models/inkling2/model.hpp`, `model.cpp`: `peer_stride(l)`이 256B 정렬만 수행해 `sizeof(block_nvfp4)=36`으로 나누어떨어지지 않아(`% 36 != 0`) MMQ의 `expert_bytes / 36` 계산 시 GPU 1의 모든 전문가 가중치가 어긋남 → `lcm(256, 36) = 2304` 정렬로 수정 (`15bbfa4a`).
+  - `src/models/inkling2/prompt.cpp`: `Lane::mmq`가 GPU 0 컨텍스트에서 생성되던 문제를 `init_lane()` 내부에서 각 GPU(`cudaSetDevice` 이후)에 생성하도록 수정 (`15bbfa4a`, `d3b5fd61`).
+
+### 2.8 LiteLLM / OpenAI 클라이언트 호환성 개선 (`3b091061`)
+- `serve/service.py`의 `/v1/models` 응답(`Service.model_entry()`)에 최상위 필드 `"max_model_len"`과 `"context_length"`를 추가(기존 `"meta": {"n_ctx": ...}` 유지)하여 LiteLLM(`hosted_vllm/` 등) 및 OpenWebUI가 컨텍스트 길이를 자동 인식할 수 있도록 개선.
+
+---
+
+## 3. 단위 테스트 및 모델별 벤치마크 결과
+
+### 3.1 CUDA / 패리티 테스트 (RTX 3060 `sm_86`)
+`basalt-device`, `fp8_gemm_test`, `moe_mxfp8_test`, `q8_gemm_test`, `fp4_dense_tma_test`, `dense_ops_parity`, `prefill_mmq_nvfp4_test`, `qsa_scores_parity`, `qsa_topk_parity --selftest`, `qsa_prompt_attn_parity`, `qsa_dec_attn_parity`, `qsa_two_pass_parity` — **모두 PASS**.
+
+### 3.2 모델별 실측 성능 (2× RTX 3060 12GB, Docker)
+
+| 모델 | 설정 | 프리필 속도 | 디코드 속도 | 비고 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Qwen3.8-FN-NVFP4-DQ8** (124 GiB) | `peer`, `int8`, `ctx=266144`, `par=2`, `kv-res=32768`, `MTP(7)`, `VISION=ON` | **904.8 tok/s** (`pp=6275`) | **37.5 ~ 39.7 tok/s** | 정상 동작 검증 완료 |
+| **Inkling-2-Mini-NVFP4-MX8** (19 GiB) | `peer`, `fp8`, `ctx=131072`, `par=2`, `DSpark(7)`, `VISION=ON` | **1,225 ~ 1,246 tok/s** (`pp=3546`, `pp=10842`) | **46.2 ~ 57.5 tok/s** | 수정 전 ~68 tok/s 대비 **~18배 향상**, 정상 출력 검증 완료 |
+| **Qwen3.8-27B-QUASAR-NVFP4** (20 GiB) | `split (48,52)`, `int8`, `ctx=131072`, `par=1`, `kv-res=4096`, `DFlash(7)`, `VISION=ON` | 로딩 9.0s (`cuda0=7.6G`, `cuda1=8.4G`) | **11.8 tok/s** (`acc=57%`) | ⚠️ **WIP**: 기동/속도 확인됨, `sm_86` dense 경로 출력 품질 점검 진행 중 |
+
+---
+
+## 4. Docker 실행 방법
+
+### 4.1 이미지 빌드
+```bash
+docker compose build
+```
+
+### 4.2 `.env` 설정 예시 (모델별)
+
+> ⚠️ `.env*` 파일에는 `API_KEY`가 포함되므로 Git에 커밋하지 마세요(`.gitignore`에 제외됨).
+
+#### Qwen3.8-Flash-Next (`.env.qwen3.8-flash-next`)
+```env
+API_KEY=your-secret-api-key
+MODEL=Qwen3.8-FN-NVFP4-DQ8
+MODEL_ALIAS=qwen3.8-flash-next
+GPU_MODE=peer
+GPU_SHARE=
+MAX_LEN=266144
+PARALLEL=2
+KV_RESIDENT=32768
+KV_CACHE=int8
+SPEC=MTP
+DRAFT_TOKENS=7
+VISION=ON
+```
+
+#### Inkling-2-Mini (`.env.inkling-2-mini`)
+```env
+API_KEY=your-secret-api-key
+MODEL=Inkling-2-Mini-NVFP4-MX8
+MODEL_ALIAS=inkling-2-mini
+GPU_MODE=peer
+GPU_SHARE=
+MAX_LEN=131072
+PARALLEL=2
+KV_RESIDENT=0
+KV_CACHE=fp8
+SPEC=DSpark
+DRAFT_TOKENS=7
+VISION=ON
+```
+
+#### Qwen3.8-27B Dense (`.env.qwen3.8-27b`, WIP)
+```env
+API_KEY=your-secret-api-key
+MODEL=Qwen3.8-27B-QUASAR-NVFP4
+MODEL_ALIAS=qwen3.8-27b
+GPU_MODE=split
+GPU_SHARE=48,52
+MAX_LEN=131072
+PARALLEL=1
+KV_RESIDENT=4096
+KV_CACHE=int8
+SPEC=DFlash
+DRAFT_TOKENS=7
+VISION=ON
+```
+
+### 4.3 컨테이너 기동
+```bash
+# 기본 .env 사용
+docker compose up -d
+
+# 특정 모델 프로파일 사용
+docker compose --env-file .env.qwen3.8-flash-next up -d --force-recreate
+docker compose --env-file .env.inkling-2-mini up -d --force-recreate
+```

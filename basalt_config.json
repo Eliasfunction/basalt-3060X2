@@ -1,0 +1,34 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "model": "/models/Qwen3.8-FN-NVFP4-DQ8.basalt",
+      "alias": "qwen3.8-flash-next",
+      "gpu": "0,1",
+      "gpu-mode": "peer",
+      "kv": "int8",
+      "max-context": 262144,
+      "parallel": 2,
+      "vision": "dynamic"
+    }
+  ],
+  "engine": {
+    "expert-cache": "auto",
+    "prefill": "auto",
+    "resident-experts": true,
+    "kv-resident": 32768,
+    "expert-profile-save": "/data/.cache/basalt/learned.prof",
+    "conversation-cache-mib": 16384,
+    "conversation-cache-slots": 12,
+    "conversation-cache-disk-mib": 16384,
+    "conversation-cache-min-tokens": 2048,
+    "vram-reserve-mib": 700,
+    "peer-reserve-mib": 600,
+    "ram-reserve-mib": 2048
+  },
+  "server": {
+    "host": "0.0.0.0",
+    "port": 8080,
+    "allowed-host": ["*"]
+  }
+}
