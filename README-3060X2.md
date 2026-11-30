@@ -179,6 +179,11 @@ docker compose --env-file .env.inkling-2-mini up -d --force-recreate
 | **2단계** | `DRAFT_TOKENS=3` / `4` / `5` | 47.5 / 49.4 / 47.8 | 46.2 / 46.6 / 45.2 | 44.9 / 47.8 / 48.5 | ❌ `7` 유지 (평균 49.5 최고) |
 | **3단계** | `ple-io=ram` + `pcie-frac=0.20/0.45` / `prefill=4096` | 48.6 ~ 49.1 | 44.6 ~ 46.2 | 47.6 ~ 50.9 | ❌ `direct` + `auto(0.34)` 유지 (로딩 +71s, RAM +50.7G 대비 이득 없음) |
 
+#### 메모리 / NVMe 동작 방식 (`Qwen3.8-FN-NVFP4-DQ8`, 124 GiB)
+- **모델 본체·전문가 가중치 (69.7 GiB)**: 기동 시 **전부 RAM(61.7 GiB) + VRAM(GPU 0/1)**에 상주하며, 추론 중 가중치 때문에 NVMe를 읽지 않습니다.
+- **PLE n-gram 테이블 (50.7 GiB)**: 기본값인 `ple-io=direct`로 NVMe에 두고 내부 **RAM 캐시(약 100만 행)**에 없는 경우에만 4 KiB 단위로 NVMe에서 읽습니다. 실측상 NVMe + 100만 행 캐시만으로 속도 병목이 없으며, `ple-io=ram`은 로딩 +71초·RAM +50.7 GiB 소모 대비 속도 이득이 없어 기본값(`direct`)을 유지합니다.
+- *(NVMe 읽기를 완전히 없애고 싶다면 `basalt_config.json`의 `engine`에 `"ple-io": "ram"`을 추가하면 됩니다.)*
+
 ---
 
 ## 6. 새 서버 원클릭 설치 및 한국어 패치 스크립트
