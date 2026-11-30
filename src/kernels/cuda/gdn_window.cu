@@ -558,22 +558,35 @@ static void by_width(int n_embd, int max_t, L launch) {
 template<int MAXT, int NJ> struct RecK { static constexpr auto f = rec_kernel<MAXT, NJ>; };
 template<int MAXT, int NJ> struct SegK { static constexpr auto f = rec_seg_kernel<MAXT, NJ>; };
 #else
-// Per-device reusable scratch buffers for cluster-free split fallback on sm_86/sm_89.
-static float* ensure_scratch(float* (&buf)[16], size_t (&cap)[16], size_t need) {
-    int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev < 0 || dev >= 16) dev = 0;
-    if (cap[dev] < need) {
-        if (buf[dev]) cudaFree(buf[dev]);
-        buf[dev] = nullptr;
-        cap[dev] = 0;
-        if (cudaMalloc(&buf[dev], need * sizeof(float)) != cudaSuccess) {
-            basalt::log::error("basalt", "gdn_window: scratch alloc failed (%zu floats)", need);
-            std::exit(1);
-        }
-        cap[dev] = need;
+// Static device scratch buffers for cluster-free split fallback on sm_86/sm_89
+// (graph-capture safe: cudaGetSymbolAddress performs no allocation).
+constexpr size_t kSm86MaxO = 32ull * S * 64ull;
+constexpr size_t kSm86MaxG = 2ull * 32ull * 64ull;
+__device__ float g_sm86_o_scratch[kSm86MaxO];
+__device__ float g_sm86_g_scratch[kSm86MaxG];
+static float* sm86_o_ptr(size_t need) {
+    if (need > kSm86MaxO) {
+        basalt::log::error("basalt", "gdn_window: o scratch overflow (%zu > %zu)", need, kSm86MaxO);
+        std::exit(1);
     }
-    return buf[dev];
+    void* ptr = nullptr;
+    if (cudaGetSymbolAddress(&ptr, g_sm86_o_scratch) != cudaSuccess || !ptr) {
+        basalt::log::error("basalt", "gdn_window: cudaGetSymbolAddress(o) failed");
+        std::exit(1);
+    }
+    return static_cast<float*>(ptr);
+}
+static float* sm86_g_ptr(size_t need) {
+    if (need > kSm86MaxG) {
+        basalt::log::error("basalt", "gdn_window: gates scratch overflow (%zu > %zu)", need, kSm86MaxG);
+        std::exit(1);
+    }
+    void* ptr = nullptr;
+    if (cudaGetSymbolAddress(&ptr, g_sm86_g_scratch) != cudaSuccess || !ptr) {
+        basalt::log::error("basalt", "gdn_window: cudaGetSymbolAddress(g) failed");
+        std::exit(1);
+    }
+    return static_cast<float*>(ptr);
 }
 #endif
 template<int MAXT, int NJ> struct SplitK { static constexpr auto f = rec_split_kernel<MAXT, NJ>; };
@@ -593,11 +606,7 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec: %s", cudaGetErrorString(e)); std::exit(1); }
 #else
     DecRecArgs a2 = a;
-    if (!a2.o) {
-        static float* s_o[16] = {};
-        static size_t s_o_cap[16] = {};
-        a2.o = ensure_scratch(s_o, s_o_cap, (size_t) n_tok * S * mapped_heads(a));
-    }
+    if (!a2.o) a2.o = sm86_o_ptr((size_t) n_tok * S * mapped_heads(a));
     dec_gdn_rec_split(a2, n_tok, stream);
     dec_gdn_rec_norm(a2, n_tok, stream);
 #endif
@@ -618,14 +627,8 @@ void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, 
     if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_seg: %s", cudaGetErrorString(e)); std::exit(1); }
 #else
     DecRecArgs a2 = a;
-    if (!a2.o) {
-        static float* s_o[16] = {};
-        static size_t s_o_cap[16] = {};
-        a2.o = ensure_scratch(s_o, s_o_cap, (size_t) n_rows * S * a.h_v);
-    }
-    static float* s_g[16] = {};
-    static size_t s_g_cap[16] = {};
-    float* gbuf = ensure_scratch(s_g, s_g_cap, (size_t) 2 * n_rows * a.h_v);
+    if (!a2.o) a2.o = sm86_o_ptr((size_t) n_rows * S * a.h_v);
+    float* gbuf = sm86_g_ptr((size_t) 2 * n_rows * a.h_v);
     dec_gdn_gates(a2, n_rows, gbuf, stream);
     dec_gdn_rec_seg_split(a2, rows, state_off, n_rows, max_n, n_rows, stream, dst, off_c, off_hv, gbuf);
 #endif
