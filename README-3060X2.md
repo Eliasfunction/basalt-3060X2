@@ -153,3 +153,56 @@ docker compose up -d
 docker compose --env-file .env.qwen3.8-flash-next up -d --force-recreate
 docker compose --env-file .env.inkling-2-mini up -d --force-recreate
 ```
+
+---
+
+## 5. 추가 최적화 및 운영 튜닝 내역 (`5bd35a2d` 이후)
+
+### 5.1 동영상 입력(FFmpeg 6) 지원 (`5bd35a2d`)
+- `Dockerfile` 런타임 스테이지에 `libavformat60 libavcodec60 libavutil58 libswscale7`을 추가해 `video on` 활성화.
+- `/v1/models`의 `architecture.input_modalities`에 `["text", "image", "video"]`가 모두 노출됨.
+
+### 5.2 VM vCPU 확장 (8 → 12 vCPU) 효과 (`Qwen3.8-FN-NVFP4-DQ8`)
+- i9-10920X 물리 12코어에 맞춰 VM을 12 vCPU로 확장하자 Basalt CPU 워커 풀이 `7 → 11`로 자동 확장되며 디코드 속도가 **+20~27% 상승**:
+  - 일반 한국어 대화: `37.4~39.7 tok/s` → **`47.7 tok/s`**
+  - 코드 생성(`temp=0`): **`52.4 tok/s`** (`acc=94%`, `dl=3.3`)
+
+### 5.3 한국어 `mtp/draft_vocab` `n_base` 보강 및 1~3단계 A/B 벤치마크
+- **원인 발견**: 원본 `Qwen3.8-FN-NVFP4-DQ8.basalt`의 `mtp/draft_vocab`(106,299 토큰) 중 매 스텝 기본 탐색하는 `n_base`(40,525)에는 한글 토큰이 **36개**뿐이었고, 나머지 **6,771개** 한글 토큰은 프롬프트에 등장할 때만 활성화되는 tail에 빠져 있었음.
+- **패치 (`tools/patch_ko_draft_vocab.py`)**: 전체 6,807개 한글 토큰을 `n_base`(47,296)로 승격(바이트 크기·총 토큰 수 동일, 헤더 SHA-256 자동 갱신 및 원본 백업 지원).
+- **1~3단계 A/B 실측 비교 (12 vCPU + 2× RTX 3060)**:
+
+| 단계 | 테스트 항목 | 한국어 1 | 한국어 2 | 코드 (`temp=0`) | 결론 |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **기준** | 패치 전 (`DRAFT_TOKENS=7`) | 44.5 t/s | 46.1 t/s | - | Baseline |
+| **1단계** | **한국어 `draft_vocab` (`n_base=47,296`)** | **48.5 t/s** | **47.7 t/s** | **52.4 t/s** | ✅ **채택 (+6.2%)** |
+| **2단계** | `DRAFT_TOKENS=3` / `4` / `5` | 47.5 / 49.4 / 47.8 | 46.2 / 46.6 / 45.2 | 44.9 / 47.8 / 48.5 | ❌ `7` 유지 (평균 49.5 최고) |
+| **3단계** | `ple-io=ram` + `pcie-frac=0.20/0.45` / `prefill=4096` | 48.6 ~ 49.1 | 44.6 ~ 46.2 | 47.6 ~ 50.9 | ❌ `direct` + `auto(0.34)` 유지 (로딩 +71s, RAM +50.7G 대비 이득 없음) |
+
+---
+
+## 6. 새 서버 원클릭 설치 및 한국어 패치 스크립트
+
+### 6.1 새 서버 한방 설치 (`setup-3060x2.sh`)
+```bash
+git clone https://github.com/giocom/basalt-3060X2.git
+cd basalt-3060X2
+
+# 모델 폴더 지정 후 한 번에 환경파일 생성 + 한국어 draft_vocab 패치 + 이미지 빌드 + 기동
+MODELS_DIR=/mnt2/adamant/models ./setup-3060x2.sh qwen3.8-flash-next
+
+# 다른 모델 프로파일로 기동 (이미지가 이미 있으면 SKIP_BUILD=1)
+SKIP_BUILD=1 ./setup-3060x2.sh inkling-2-mini
+```
+
+### 6.2 한국어 `draft_vocab` 단독 점검 / 패치 / 복구 (`tools/patch_ko_draft_vocab.py`)
+```bash
+# 1) 현재 커버리지 확인 (읽기 전용)
+python3 tools/patch_ko_draft_vocab.py /mnt2/adamant/models/Qwen3.8-FN-NVFP4-DQ8.basalt --check
+
+# 2) 한글 전체 n_base 승격 패치 (컨테이너 중지 후 실행, 자동 백업)
+sudo python3 tools/patch_ko_draft_vocab.py /mnt2/adamant/models/Qwen3.8-FN-NVFP4-DQ8.basalt --apply
+
+# 3) 원본 복구 필요 시
+sudo python3 tools/patch_ko_draft_vocab.py /mnt2/adamant/models/Qwen3.8-FN-NVFP4-DQ8.basalt --restore
+```
