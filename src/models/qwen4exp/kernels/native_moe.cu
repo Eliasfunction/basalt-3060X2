@@ -193,16 +193,17 @@ __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float*
         // holding this ring means this ring's word was seen.
         const bool cpu = plan->counts[3] > 0;
         pmark = !cpu && plan->counts[2] > 0;   // only the peers' rows to wait for
-        if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) {
-            if (cpu) {
-                st_release_gpu(cpu_seen, ring | 0x80000000u);   // waiting for the pool
+        if (cpu) {
+            if (threadIdx.x == 0) {
+                if (blockIdx.x == 0 && blockIdx.y == 0) st_release_gpu(cpu_seen, ring | 0x80000000u);
                 while (*cpu_done < ring) __nanosleep(64);
                 __threadfence_system();
+                if (blockIdx.x == 0 && blockIdx.y == 0) st_release_gpu(cpu_seen, ring);
             }
+            __syncthreads();
+        } else if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) {
             st_release_gpu(cpu_seen, pmark ? ring | 0x40000000u : ring);   // (pmark: waiting for the peers' rows)
         }
-        if (cpu)
-            while (ld_acquire_gpu(cpu_seen) != ring) __nanosleep(32);
     }
     // every other mapped row's load is issued before the first one is used
 #pragma unroll
