@@ -322,7 +322,6 @@ public:
                               kPromptChunk);
         if (w != WideOpen::Wide) return w;
         chunk_ = kWidePromptChunk;
-        lane().mmq = std::make_unique<mmq::Context>();
         carve_lane();
         return w;
     }
@@ -378,6 +377,7 @@ public:
             err = "out of device memory for the prompt path (" + std::to_string(c.at >> 20) + " MiB)";
             return false;
         }
+        lane().mmq = std::make_unique<mmq::Context>();
         carve_lane();
         // the arena before `ident` (the one buffer set once) is scratch outside a prompt: decode may keep expert copies there
         // (InklingModel::set_prompt_arena); not under gpu-mode peer, which reads the zeros above
