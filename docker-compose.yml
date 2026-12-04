@@ -34,6 +34,7 @@ services:
       - KV_CACHE=${KV_CACHE:-int8}
       - SPEC=${SPEC:-MTP}
       - DRAFT_TOKENS=${DRAFT_TOKENS:-7}
+      - DRAFTER=${DRAFTER:-}
       - VISION=${VISION:-ON}
       - PLE_IO=${PLE_IO:-}
       - HANJA_FILTER=${HANJA_FILTER:-OFF}
@@ -63,6 +64,7 @@ services:
         kv_cache = env_clean("KV_CACHE", "int8").lower()
         spec_mode = env_clean("SPEC", "MTP").upper()
         draft_toks = int(env_clean("DRAFT_TOKENS", "7") or "0")
+        drafter = env_clean("DRAFTER", "").lower()
         vision_raw = env_clean("VISION", "ON").upper()
         ple_io = env_clean("PLE_IO", "").lower()
         hanja_raw = env_clean("HANJA_FILTER", "OFF").upper()
@@ -108,6 +110,11 @@ services:
         else:
             eng.pop("kv-resident", None)
 
+        if drafter in ("mtp", "dflash2"):
+            eng["drafter"] = drafter
+        else:
+            eng.pop("drafter", None)
+
         if spec_mode in ("OFF", "NONE", "0", "FALSE"):
             eng["spec"] = 0
         elif draft_toks > 0:
@@ -130,7 +137,7 @@ services:
         print(
             f"[entrypoint] model=/models/{m} alias={alias_str} gpu-mode={gpu_mode} parallel={par} "
             f"max-context={max_len} kv={kv_cache} spec={spec_mode}(win={eng.get("spec", "default")}) "
-            f"vision={mdl.get("vision", "off")} ple-io={eng.get("ple-io", "direct")} hanja={hanja_str}",
+            f"vision={mdl.get("vision", "off")} ple-io={eng.get("ple-io", "direct")} drafter={eng.get("drafter", "auto")} hanja={hanja_str}",
             flush=True,
         )
         '

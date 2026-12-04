@@ -27,6 +27,10 @@ elif [ "$file_id" = "qwen4-35b-a3b-q5-p1" ] || [ "$file_id" = "qwen4-q5-p1" ]; t
     env_file_name=".env.qwen4-35b-a3b-q5-p1"
 elif [ "$file_id" = "qwen4-35b-a3b-q5-p2" ] || [ "$file_id" = "qwen4-q5-p2" ]; then
     env_file_name=".env.qwen4-35b-a3b-q5-p2"
+elif [ "$file_id" = "qwen4-35b-a3b-nvfp4-p1" ] || [ "$file_id" = "qwen4-nvfp4-p1" ]; then
+    env_file_name=".env.qwen4-35b-a3b-nvfp4-p1"
+elif [ "$file_id" = "qwen4-35b-a3b-nvfp4-p2" ] || [ "$file_id" = "qwen4-nvfp4-p2" ]; then
+    env_file_name=".env.qwen4-35b-a3b-nvfp4-p2"
 else
     # 지정된 목록에 없으면 기본 규칙 적용
     env_file_name=".env.qwen3.8-flash-next"
