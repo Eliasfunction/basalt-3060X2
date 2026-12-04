@@ -15,7 +15,9 @@ ARG BASALT_MODELS=all
 FROM nvidia/cuda:${CUDA_TAG}-devel-ubuntu24.04 AS builder
 
 ARG CUDA_ARCH
-ARG BASALT_MODELS
+# Models built into the image (cmake -DBASALT_MODELS): "all" builds every model; a semicolon list of
+# architecture ids from BASALT_BUILTIN_MODELS (see cmake/models.cmake) builds only those, for hosts that serve a subset.
+ARG BASALT_MODELS=all
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update \
@@ -29,7 +31,7 @@ COPY . /opt/basalt/
 RUN cmake -S . -B build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCH} \
-        -DBASALT_MODELS=${BASALT_MODELS} \
+        -DBASALT_MODELS="${BASALT_MODELS}" \
     && cmake --build build -j"$(nproc)" \
     && python3 -m venv .venv \
     && .venv/bin/pip install --no-cache-dir -r requirements.txt

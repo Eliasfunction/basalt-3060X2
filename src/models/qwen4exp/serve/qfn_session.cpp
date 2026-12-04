@@ -31,7 +31,10 @@ void QfnSession::reset() {
 // a start without slots (a KV format whose windows cannot batch) runs the verifier's solo windows: no batch rows
 // A window of more rows than the device-planned expert tail holds plans its experts on the host, which costs a round more
 // than its drafts return: drafts fill a round up to the device-planned rows, past them a slot takes one row.
-int QfnSession::round_rows(int slots) const { return std::min(batch_rows(), std::max(slots, basalt::kernels::kVerifyDmMaxT)); }
+int QfnSession::round_rows(int slots) const {
+    const int dm = e_.ver.dm_rows() > 0 ? e_.ver.dm_rows() : basalt::kernels::kVerifyDmMaxT;
+    return std::min(batch_rows(), std::max(slots, dm));
+}
 
 int QfnSession::batch_rows() const { return e_.solo() || e_.turns ? 0 : std::min(basalt::kernels::kVerifyMaxT, e_.ver.max_t()); }
 int QfnSession::max_window() const { return e_.solo() ? (e_.mtp_on || e_.df_on ? e_.S : 1) : e_.batch_spec ? e_.S : 1; }
@@ -323,6 +326,9 @@ void QfnSession::end_prompt() {
     reading_ = false;
     std::string err;
     if (!e_.read_finish(b_, err)) basalt::log::warn("basalt serve", "the prompt path's buffers: %s", err.c_str());
+    // the prompt's pictures are read: the slot's text cells rotate by the shifted identity rows, and its range of the
+    // image position table is the next picture read's
+    if (!e_.mrope_host.empty()) (void) e_.vis_set(b_, e_.vis_slot[(size_t) b_].imgs, false, err);
     // a request decoded alone starts its adaptation from the experts its own prompt routed to
     if (!e_.drive.d.usage.empty() && e_.stages.empty()) {
         std::vector<uint32_t> hist;
