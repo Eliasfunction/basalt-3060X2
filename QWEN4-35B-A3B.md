@@ -139,3 +139,29 @@ sudo ./start.sh down qwen4-35b-a3b    # 중지
 4. **권장 선택**:
    - **최고 응답 속도 + 빠른 재기동(~20초)**: `UD-Q4_K_XL` (`SPEC=MTP`, ~73 tok/s)
    - **최고 품질 + 장문에서도 60 tok/s대 유지**: `UD-Q8_K_XL` (`SPEC=MTP`, 52~66 tok/s, 초기 로딩 ~2분)
+---
+
+## 5. 추가 튜닝 및 버그 수정 (`PLE_IO=ram`, `512K`, `DRAFT_TOKENS=7`)
+
+### 5.1 Qwen4-35B-A3B CPU Expert 버퍼 오버플로우 수정 (`expert_dispatch.cpp`)
+- **원인**: `src/models/qwen4exp/decode/expert_dispatch.cpp`의 `expert_pool_dispatch_multi()`가 CPU expert 출력 버퍼(`h_ymiss_`)와 입력(`x_f`)을 모델의 실제 hidden 크기(`n_embd = 2048`) 대신 `Qwen3.8-Flash-Next`용 전역 상수 `H = 2560`으로 인덱싱하고 있었습니다.
+- **영향**: `DRAFT_TOKENS=5`/`7`에서 CPU expert 미스가 발생하면 `h_ymiss_`(512 KiB) 끝을 넘어 인접한 `h_qseg_`를 덮어써 `native_qsa_indexer_commit_seg`에서 `illegal memory access`가 발생했습니다. (`n_embd = 2560`인 `Qwen3.8-Flash-Next`나 다른 아키텍처 모델에는 영향 없음)
+- **수정**:
+  - `expert_dispatch.cpp`: `const int64_t H = native ? lay.fmt[(size_t) d.layers].n_embd : basalt::kernels::cpu::H;`로 모델 실제 `n_embd` stride 사용 (크래시 해결 + CPU expert 미스 정확도 정상화)
+  - `qfn_session.cpp`: `decode_window()`에서 `r.pos > 0`일 때도 항상 `commit_settle()`을 호출하도록 방어 보강
+  - `docker-compose.yml`: `PLE_IO=ram|direct` 환경변수 지원 추가
+
+### 5.2 Q8 튜닝 전/후 실측 비교 (`MAX_LEN=524288`, `PLE_IO=ram`)
+
+| 구간 | 변경 전 (`1M`, `ple-io=direct`, `DRAFT=3`) | 변경 후 (`512K`, `ple-io=ram`, `DRAFT=3`) | `512K`, `ple-io=ram`, `DRAFT=7` |
+| :--- | :--- | :--- | :--- |
+| **초기 로딩** | 118 s | **56 s** (PLE 20.3 GiB RAM 적재 10.5s 포함) | **56 s** (warm ~26 s) |
+| **단문 (256tok)** | TG 51.8 tok/s | TG **71.9 tok/s** (+38.8%) | **65.0 ~ 69.2 tok/s** (코드 MTP 86.7%) |
+| **8K** | PP 2,332 / TG 56.8 tok/s | PP **2,371** / TG **64.6 tok/s** | - |
+| **16K** | PP 2,825 / TG 57.9 tok/s | PP 2,559 / TG **69.5 tok/s** | - |
+| **32K** | PP 3,445 / TG 62.7 tok/s | PP 3,285 / TG **67.8 tok/s** | - |
+| **64K** | PP 3,961 / TG 59.7 tok/s | PP 3,900 / TG **65.6 tok/s** | - |
+| **128K** | PP 4,169 / TG 65.9 tok/s | PP **4,202** / TG **65.6 tok/s** | - |
+| **256K** | PP 4,066 / TG 62.6 tok/s | PP **4,108** / TG **64.1 tok/s** (MTP 86.7%) | - |
+
+- `PLE_IO=ram`으로 20.3 GiB PLE 테이블 전체를 시스템 RAM에 상주시켜도 125 GiB 서버 기준 **55 GiB RAM 여유**가 남습니다.
