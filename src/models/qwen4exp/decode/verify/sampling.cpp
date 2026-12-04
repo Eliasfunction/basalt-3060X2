@@ -41,10 +41,33 @@ bool Verifier::set_logit_bias(const std::vector<float>& bias, std::string& err) 
     return true;
 }
 
+bool Verifier::set_hanja_bias(const std::vector<float>& bias, std::string& err) {
+    if (next_ && !next_->set_hanja_bias(bias, err)) return false;
+    if (next_) return true;
+    const OnDevice on_device(device_);
+    if (bias.empty()) {
+        if (hanja_bias_device_) { cudaFree(hanja_bias_device_); hanja_bias_device_ = nullptr; }
+        sampling_.hanja_bias = nullptr;
+        return true;
+    }
+    if (bias.size() != (size_t) n_vocab_) {
+        err = "hanja_bias: the vocabulary size does not match";
+        return false;
+    }
+    const size_t bytes = bias.size() * sizeof(float);
+    if ((!hanja_bias_device_ && cudaMalloc((void**) &hanja_bias_device_, bytes) != cudaSuccess) ||
+        cudaMemcpyAsync(hanja_bias_device_, bias.data(), bytes, cudaMemcpyHostToDevice, cs_) != cudaSuccess ||
+        cudaStreamSynchronize(cs_) != cudaSuccess) {
+        err = "hanja_bias: the upload failed";
+        return false;
+    }
+    return true;
+}
+
 int Verifier::head_keep() const {
     using namespace basalt::kernels;
     if (!head_sampling_) return 1;   // the recorded greedy pick only
-    if (sampling_.logit_bias != nullptr) return 0;
+    if (sampling_.logit_bias != nullptr || sampling_.hanja_bias != nullptr) return 0;
     if (hist_d_ != nullptr && sampling_.penalty_last_n > 0 &&
         (sampling_.penalty_repeat != 1.0f || sampling_.penalty_freq != 0.0f || sampling_.penalty_present != 0.0f))
         return 0;

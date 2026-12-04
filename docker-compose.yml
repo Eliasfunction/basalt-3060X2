@@ -36,6 +36,8 @@ services:
       - DRAFT_TOKENS=${DRAFT_TOKENS:-7}
       - VISION=${VISION:-ON}
       - PLE_IO=${PLE_IO:-}
+      - HANJA_FILTER=${HANJA_FILTER:-OFF}
+      - HANJA_PENALTY=${HANJA_PENALTY:-5.0}
     entrypoint:
       - /bin/sh
       - -c
@@ -63,6 +65,8 @@ services:
         draft_toks = int(env_clean("DRAFT_TOKENS", "7") or "0")
         vision_raw = env_clean("VISION", "ON").upper()
         ple_io = env_clean("PLE_IO", "").lower()
+        hanja_raw = env_clean("HANJA_FILTER", "OFF").upper()
+        hanja_pen = env_clean("HANJA_PENALTY", "5.0") or "5.0"
 
         with open("/data/basalt_config.json") as f:
             cfg = json.load(f)
@@ -79,13 +83,17 @@ services:
             mdl["gpu-share"] = gpu_share
         else:
             mdl.pop("gpu-share", None)
-        mdl["parallel"] = par
         mdl["max-context"] = max_len
         if kv_cache:
             mdl["kv"] = kv_cache
 
         is_qwen_fn = "qwen3.8-fn" in m.lower() or "flash-next" in m.lower()
         is_qwen4 = "qwen4" in m.lower()
+        if is_qwen_fn or is_qwen4:
+            mdl.pop("parallel", None)
+            mdl["max-running"] = par
+        else:
+            mdl["parallel"] = par
         is_qwen_27b = "27b" in m.lower() or "qwen35" in m.lower()
         if not (is_qwen_fn or is_qwen4):
             # Drop qwen4exp-specific engine flags for other architectures
@@ -118,18 +126,25 @@ services:
             json.dump(cfg, f, indent=2)
 
         alias_str = mdl.get("alias", "-")
+        hanja_str = ("ON(-" + hanja_pen + ")") if hanja_raw in ("ON", "TRUE", "1") else "OFF"
         print(
             f"[entrypoint] model=/models/{m} alias={alias_str} gpu-mode={gpu_mode} parallel={par} "
             f"max-context={max_len} kv={kv_cache} spec={spec_mode}(win={eng.get("spec", "default")}) "
-            f"vision={mdl.get("vision", "off")} ple-io={eng.get("ple-io", "direct")}",
+            f"vision={mdl.get("vision", "off")} ple-io={eng.get("ple-io", "direct")} hanja={hanja_str}",
             flush=True,
         )
         '
         CLEAN_KEY=$(printf '%s' "$$API_KEY" | sed 's/#.*//' | tr -d '[:space:]')
+        CLEAN_HF=$(printf '%s' "$$HANJA_FILTER" | sed 's/#.*//' | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')
+        CLEAN_HP=$(printf '%s' "$$HANJA_PENALTY" | sed 's/#.*//' | tr -d '[:space:]')
+        HF_ARGS=""
+        if [ "$$CLEAN_HF" = "ON" ] || [ "$$CLEAN_HF" = "TRUE" ] || [ "$$CLEAN_HF" = "1" ]; then
+          HF_ARGS="--hanja-filter --hanja-penalty $${CLEAN_HP:-5.0}"
+        fi
         if [ -n "$$CLEAN_KEY" ]; then
-          exec /opt/basalt/bin/basalt serve --config /tmp/basalt_config.json --host 0.0.0.0 --api-key "$$CLEAN_KEY"
+          exec /opt/basalt/bin/basalt serve --config /tmp/basalt_config.json --host 0.0.0.0 --api-key "$$CLEAN_KEY" $$HF_ARGS
         else
-          exec /opt/basalt/bin/basalt serve --config /tmp/basalt_config.json --host 0.0.0.0
+          exec /opt/basalt/bin/basalt serve --config /tmp/basalt_config.json --host 0.0.0.0 $$HF_ARGS
         fi
     deploy:
       resources:

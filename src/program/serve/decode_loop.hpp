@@ -139,6 +139,23 @@ Flow Request::decode_loop(B& b) {
                 ++grammar_resamples;
             }
         }
+        if (ppl == nullptr && req_hanja_filter && !runtime_.o.hanja_mask.empty() && runtime_.o.hanja_penalty > 0.0f &&
+            (runtime_.o.hanja_think_end >= 0 || runtime_.o.hanja_think_start >= 0)) {
+            for (int i = e0; i <= emit_a; ++i) {
+                const int32_t y = outv[(size_t) i];
+                if (!req_in_answer && runtime_.o.hanja_think_end >= 0 && y == runtime_.o.hanja_think_end) {
+                    req_in_answer = true;
+                    req_sp.hanja_filter = true;
+                    emit_a = a = i;
+                    break;
+                } else if (req_in_answer && runtime_.o.hanja_think_start >= 0 && y == runtime_.o.hanja_think_start) {
+                    req_in_answer = false;
+                    req_sp.hanja_filter = false;
+                    emit_a = a = i;
+                    break;
+                }
+            }
+        }
         if (req_logprobs >= 0 && ppl == nullptr && emit_a >= e0) {   // the picks are final: read their rows before the commit
             constexpr int S = basalt::kernels::kLogprobStride;
             lp_rows.resize((size_t) (emit_a + 1 - e0) * S);

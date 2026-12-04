@@ -310,7 +310,7 @@ bool Verifier::sample_rows(int S, std::string& err) {
     for (int t = 0; t < S; ++t) {
         basalt::kernels::SamplerParams sp = slot_sp_[(size_t) last_rows_[t]];
         const bool pen = bh_d_ != nullptr && sp.penalty_last_n > 0;
-        if ((sp.greedy || sp.temperature <= 0.0f) && !pen) continue;   // the recorded greedy pick stands
+        if ((sp.greedy || sp.temperature <= 0.0f) && !pen && sp.logit_bias == nullptr && sp.hanja_bias == nullptr) continue;   // the recorded greedy pick stands
         sp.counter = (uint64_t) last_pos_b_[t];   // Philox(seed, position): the solo window's draw for this position
         if (!pen) sp.penalty_last_n = 0;
         basalt::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_,

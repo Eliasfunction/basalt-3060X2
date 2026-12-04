@@ -234,6 +234,53 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
 TOKENIZER_NEEDED = ("vocab.json", "merges.txt", "token_type.json")
 
 
+
+def hanja_filter_words(files: dict | None, penalty: float, known: set | None) -> list[str]:
+    """Build a uint8[n_vocab] CJK/kana soft-penalty mask once from vocab.json and return engine flags."""
+    if not files or "vocab.json" not in files or penalty <= 0.0:
+        return []
+    import json, os, re
+    vocab = json.loads(files["vocab.json"])
+    n_vocab = max(vocab.values()) + 1 if vocab else 0
+    if n_vocab <= 0:
+        return []
+    bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) + list(range(ord("®"), ord("ÿ") + 1))
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    u2b = dict(zip([chr(c) for c in cs], bs))
+    pat_hanja2 = re.compile(r"[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\U00020000-\U0002A6DF]{2,}")
+    pat_kana = re.compile(r"[\u3040-\u309F\u30A0-\u30FF\u31F0-\u31FF\uFF65-\uFF9F]")
+    mask = bytearray(n_vocab)
+    cnt = 0
+    for tok, tid in vocab.items():
+        if not (0 <= tid < n_vocab):
+            continue
+        try:
+            text = bytes([u2b[ch] for ch in tok]).decode("utf-8", errors="ignore")
+        except KeyError:
+            text = tok
+        if pat_hanja2.search(text) or pat_kana.search(text):
+            mask[tid] = 1
+            cnt += 1
+    mask_path = f"/tmp/basalt-hanja-mask-{os.getpid()}.bin"
+    with open(mask_path, "wb") as f:
+        f.write(mask)
+    think_start = vocab.get("<think>", -1)
+    think_end = vocab.get("</think>", -1)
+    print(tagged("hanja", f"{cnt} tokens penalized (-{penalty:g}), answer-only after </think>({think_end})"), flush=True)
+    return [
+        "--hanja-mask", mask_path,
+        "--hanja-penalty", f"{penalty:g}",
+        "--hanja-think-start", str(think_start),
+        "--hanja-think-end", str(think_end),
+    ]
+
+
 def tokenizer_of(files: dict):
     """The tokenizer the files describe: the byte one for none."""
     if "vocab.json" not in files:
@@ -340,6 +387,8 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         if a.grammar and not has_grammar:
             print(tagged("warning", "grammar is on but this engine has no --grammar; requests go without one"), flush=True)
         gwords = grammar_words(known)
+        if getattr(a, 'hanja_filter', False):
+            gwords += hanja_filter_words(cfg.get('tokenizer'), getattr(a, 'hanja_penalty', 5.0), known)
         if not more_samplers and more_samplers_on(sampling_defaults):
             raise ModelError("--more-samplers is off: a default that sets " + ", ".join(more_samplers_on(sampling_defaults))
                              + " needs --more-samplers on")

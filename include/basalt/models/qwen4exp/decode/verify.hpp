@@ -176,6 +176,7 @@ public:
     void set_sampling(const basalt::kernels::SamplerParams& sp) {
         sampling_ = sp;   // row t of a window at pos0 draws Philox(seed, pos0 + t): see run()
         sampling_.logit_bias = logit_bias_host_.empty() ? nullptr : logit_bias_device_;
+        sampling_.hanja_bias = (sp.hanja_filter && hanja_bias_device_ != nullptr) ? hanja_bias_device_ : nullptr;
         if (next_) next_->set_sampling(sp);
     }
     /// The sampler's buffers for a list longer than its top_k kernels keep (top_k 0, or above 64), on the stream the
@@ -189,6 +190,7 @@ public:
     /// clears it.  Applies to this verifier's own sampling only: the drafter never sees it.  Call before set_sampling;
     /// copied to the final stage's device only when it changed.
     bool set_logit_bias(const std::vector<float>& bias, std::string& err);
+    bool set_hanja_bias(const std::vector<float>& bias, std::string& err);
     /// Draws row `t` of the window just run again, with `bias` (one float per vocabulary entry, -inf bans) in place of
     /// the request's logit_bias; the penalties, the filters and the position's draw are the window's own. `pos0` is the
     /// window's first position; a batch window's row ignores it and draws with its own slot's sampling and position.
@@ -331,7 +333,10 @@ public:
         if (next_) next_->set_slot_rope_offset(slot, offset);
     }
     void set_slot_sampling(int slot, const basalt::kernels::SamplerParams& sp) {
-        if (slot >= 0 && slot < (int) slot_sp_.size()) slot_sp_[(size_t) slot] = sp;
+        if (slot >= 0 && slot < (int) slot_sp_.size()) {
+            slot_sp_[(size_t) slot] = sp;
+            slot_sp_[(size_t) slot].hanja_bias = (sp.hanja_filter && hanja_bias_device_ != nullptr) ? hanja_bias_device_ : nullptr;
+        }
         if (next_) next_->set_slot_sampling(slot, sp);
     }
     /// The next batch window's penalty histories: one row of `len` int32 per window row (penalty_rows), on the last
@@ -531,6 +536,7 @@ private:
     bool draft_probe_ = false;           ///< set_draft_probe
     std::vector<float> logit_bias_host_;
     float* logit_bias_device_ = nullptr;
+    float* hanja_bias_device_ = nullptr;
     float* row_bias_device_ = nullptr;   ///< resample_row's bias
     float* lp_buf_ = nullptr;            ///< row_logprobs: its scratch, kLogprobStride floats a row, then the picks
     size_t lp_cap_ = 0;                  ///< its rows

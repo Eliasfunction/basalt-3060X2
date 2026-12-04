@@ -15,10 +15,18 @@ elif [ "$file_id" = "qweb3.8-27b" ]; then
     env_file_name=".env.qweb3.8-27b"
 elif [ "$file_id" = "inkling" ]; then
     env_file_name=".env.inkling-2-mini"
-elif [ "$file_id" = "qwen4-35b-a3b" ] || [ "$file_id" = "qwen4" ]; then
-    env_file_name=".env.qwen4-35b-a3b"
-elif [ "$file_id" = "qwen4-35b-a3b-q8" ] || [ "$file_id" = "qwen4-q8" ]; then
-    env_file_name=".env.qwen4-35b-a3b-q8"
+elif [ "$file_id" = "qwen4-35b-a3b-q4-p1" ] || [ "$file_id" = "qwen4-q4-p1" ]; then
+    env_file_name=".env.qwen4-35b-a3b-q4-p1"
+elif [ "$file_id" = "qwen4-35b-a3b-q8-q4-p2" ] || [ "$file_id" = "qwen4-q4-p2" ]; then
+    env_file_name=".env.qwen4-35b-a3b-q4-p2"
+elif [ "$file_id" = "qwen4-35b-a3b-q8-p1" ] || [ "$file_id" = "qwen4-q8-p1" ]; then
+    env_file_name=".env.qwen4-35b-a3b-q8-p1"
+elif [ "$file_id" = "qwen4-35b-a3b-q8-q8-p2" ] || [ "$file_id" = "qwen4-q8-p2" ]; then
+    env_file_name=".env.qwen4-35b-a3b-q8-p2"
+elif [ "$file_id" = "qwen4-35b-a3b-q5-p1" ] || [ "$file_id" = "qwen4-q5-p1" ]; then
+    env_file_name=".env.qwen4-35b-a3b-q5-p1"
+elif [ "$file_id" = "qwen4-35b-a3b-q5-p2" ] || [ "$file_id" = "qwen4-q5-p2" ]; then
+    env_file_name=".env.qwen4-35b-a3b-q5-p2"
 else
     # 지정된 목록에 없으면 기본 규칙 적용
     env_file_name=".env.qwen3.8-flash-next"

@@ -36,6 +36,15 @@ Flow Request::read_prompt() {
     req_sp.smooth_factor = req_smooth_factor;
     req_sp.smooth_curve = req_smooth_curve;
     req_sp.counter = 0;
+    req_in_answer = true;
+    if (runtime_.o.hanja_think_start >= 0 || runtime_.o.hanja_think_end >= 0) {
+        for (size_t i = ids.size(); i > 0; --i) {
+            const int64_t tid = ids[i - 1];
+            if (runtime_.o.hanja_think_end >= 0 && tid == runtime_.o.hanja_think_end) { req_in_answer = true; break; }
+            if (runtime_.o.hanja_think_start >= 0 && tid == runtime_.o.hanja_think_start) { req_in_answer = false; break; }
+        }
+    }
+    req_sp.hanja_filter = req_hanja_filter && req_in_answer && !runtime_.o.hanja_mask.empty() && runtime_.o.hanja_penalty > 0.0f;
     if (const Flow flow = set_sampling(); flow != Flow::proceed) return flow;
     cancelled = false;
     // The prompt is read in two parts when it has a turn boundary past `resume`: up to the last <|im_start|>

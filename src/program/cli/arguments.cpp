@@ -226,6 +226,10 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         }
         else if (a == "--peer-reserve-mib") o.peer_reserve_mib = std::atoi(next("--peer-reserve-mib"));
         else if (a == "--expert-profile") o.expert_profile = next("--expert-profile");
+        else if (a == "--hanja-mask") o.hanja_mask = next("--hanja-mask");
+        else if (a == "--hanja-penalty") o.hanja_penalty = (float) std::atof(next("--hanja-penalty"));
+        else if (a == "--hanja-think-start") o.hanja_think_start = (int32_t) std::atoll(next("--hanja-think-start"));
+        else if (a == "--hanja-think-end") o.hanja_think_end = (int32_t) std::atoll(next("--hanja-think-end"));
         else if (a == "--resident-budget-gib") {
             const char* raw = next("--resident-budget-gib");
             char* end = nullptr;

@@ -675,6 +675,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="on: a request on any generation API may hold its text to its own `grammar` (GBNF text) or "
                          "`grammar_schema` (a JSON schema); off (the default) such a request gets a 400. The chat APIs' "
                          "grammar for tools and response formats is --grammar's either way. Command line only")
+    ap.add_argument("--hanja-filter", action="store_true",
+                    help="apply a soft GPU logit penalty to multi-char Hanja and Japanese kana tokens after </think>")
+    ap.add_argument("--hanja-penalty", type=float, default=5.0,
+                    help="soft logit penalty magnitude for --hanja-filter (default 5.0)")
     ap.add_argument("--api-key", default="",
                     help="require this key on /v1/* (Authorization: Bearer ... or x-api-key); command line only, "
                          "not allowed in a --config file")

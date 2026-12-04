@@ -186,6 +186,8 @@ Flow Request::complete() {
             sl.cvec = runtime_.cvec_cached;
             sl.imgs = runtime_.live_imgs;
             sl.lp_top = req_logprobs;
+            sl.hanja_enabled = req_hanja_filter && !runtime_.o.hanja_mask.empty() && runtime_.o.hanja_penalty > 0.0f;
+            sl.in_answer = req_in_answer;
                             sl.guard = std::move(gguard);   // the request's grammar, already past the tokens the request decoded here
             // the slot keeps its conversation's longest checkpoint (its next turn) and its shortest (the
             // system prompt, which other requests may share)

@@ -96,6 +96,10 @@ struct CommonOptions {
     /// --ram-reserve-mib: the RAM left free for the rest of the system (platform::ram_reserve); 0 turns the guard off.
     int64_t ram_reserve_mib = (int64_t) (basalt::platform::kDefaultRamReserveBytes >> 20);
     std::vector<int64_t> eos_ids;
+    std::string hanja_mask;              ///< --hanja-mask PATH: uint8[n_vocab] CJK/kana mask
+    float hanja_penalty = 0.0f;          ///< --hanja-penalty F: soft logit penalty (>0 enables)
+    int32_t hanja_think_start = -1;      ///< --hanja-think-start ID: <think> token id
+    int32_t hanja_think_end = -1;        ///< --hanja-think-end ID: </think> token id
     /// --gpu, --gpu-mode, --gpu-share: the cards this run uses, what they do together and their shares (gpu_select.hpp);
     /// empty = GPU 0 alone.  --gpu-plan prints the choice and exits.
     std::string gpu, gpu_mode, gpu_share;

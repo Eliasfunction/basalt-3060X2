@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../../../program/serve/session_engine.hpp"
 #include "qfn_session.hpp"
+#include <fstream>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -74,6 +75,26 @@ int QfnEngine::serve() {
     if (adapter == nullptr) {
         basalt::log::error("basalt serve", "the qwen4exp adapter is not registered");
         return 1;
+    }
+    if (!o.hanja_mask.empty() && o.hanja_penalty > 0.0f) {
+        std::ifstream mf(o.hanja_mask, std::ios::binary);
+        std::vector<uint8_t> raw((size_t) n_vocab, 0);
+        if (!mf.read(reinterpret_cast<char*>(raw.data()), (std::streamsize) raw.size())) {
+            basalt::log::error("basalt serve", "hanja filter: failed to read %s (expected %lld bytes)", o.hanja_mask.c_str(), (long long) n_vocab);
+            return 1;
+        }
+        std::vector<float> hbias((size_t) n_vocab, 0.0f);
+        size_t cnt = 0;
+        for (size_t i = 0; i < raw.size(); ++i) {
+            if (raw[i]) { hbias[i] = -o.hanja_penalty; ++cnt; }
+        }
+        std::string herr;
+        if (!ver.set_hanja_bias(hbias, herr)) {
+            basalt::log::error("basalt serve", "hanja filter: %s", herr.c_str());
+            return 1;
+        }
+        basalt::log::info("basalt serve", "hanja filter: %zu penalized tokens, penalty=-%.2f, think_start=%d, think_end=%d",
+                          cnt, o.hanja_penalty, (int) o.hanja_think_start, (int) o.hanja_think_end);
     }
     if (o.diag_batch_check) return batch_check(started);
     const int code = basalt::program::serve::run_session(o, model_file, *adapter, started);

@@ -58,6 +58,8 @@ struct SamplerParams {
     const int32_t* row_offsets = nullptr;   // optional device array [n_tokens] of draw offsets (tree depth) instead of row index
     bool greedy = false;
     const float* logit_bias = nullptr;   // optional device array [n_vocab] added to the logits first; -inf bans
+    const float* hanja_bias = nullptr;   // optional device array [n_vocab] for CJK soft penalty (resolved on head GPU)
+    bool hanja_filter = false;           // per-request/slot switch enabling hanja_bias in answer phase
     int* top_ids = nullptr;      // optional device array [n_tokens][n_top]: the sampled path's kept list, best first,
     int n_top = 0;               // -1 after it (0..32 ids per row; the greedy path leaves it unwritten)
     // Drawn drafts (speculative sampling), device arrays: rows t < n_drawn carry the draft drafts[t] (the token after

@@ -209,6 +209,22 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
             }
         }
     }
+    if (sl.hanja_enabled && (o.hanja_think_end >= 0 || o.hanja_think_start >= 0)) {
+        for (int i = 0; i <= emit_a; ++i) {
+            const int32_t y = out_[(size_t) i];
+            if (!sl.in_answer && o.hanja_think_end >= 0 && y == o.hanja_think_end) {
+                sl.in_answer = true;
+                slot_sampling[(size_t) b].hanja_filter = true;
+                emit_a = a = i;
+                break;
+            } else if (sl.in_answer && o.hanja_think_start >= 0 && y == o.hanja_think_start) {
+                sl.in_answer = false;
+                slot_sampling[(size_t) b].hanja_filter = false;
+                emit_a = a = i;
+                break;
+            }
+        }
+    }
     sl.drafts_offered += T - 1;
     sl.drafts_accepted += std::max(0, emit_a);
     ++sl.windows;

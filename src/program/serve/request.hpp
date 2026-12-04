@@ -43,6 +43,8 @@ protected:
     float req_smooth_curve{};
     std::string req_bias_text{};   // logit_bias=id:value,...: added to the verifier's logits (see ver.set_logit_bias)
     bool req_bias_present{};
+    bool req_hanja_filter = true;
+    bool req_in_answer = true;
     int64_t req_gprompt{};
     int64_t req_reply{};   ///< reply=N: the first N ids are the prompt, the rest the reply being written (no turn begins there)
     /// The tokens of the reply that come before this run (past reply=N): a seeded draw counts on from them, so a reply

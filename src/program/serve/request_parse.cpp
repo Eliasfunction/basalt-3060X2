@@ -72,6 +72,7 @@ Flow Request::parse() {
             const std::string key = tok.substr(0, eq);
             const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
             if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
+            else if (key == "hanja_filter") req_hanja_filter = (tok.substr(eq + 1) != "0");
             else if (key == "grammar") req_grammar_text = tok.substr(eq + 1);
             else if (key == "reply") req_reply = std::atoll(tok.c_str() + eq + 1);
             else if (key == "gprompt") req_gprompt = std::atoll(tok.c_str() + eq + 1);
