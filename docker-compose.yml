@@ -83,12 +83,15 @@ services:
             mdl["kv"] = kv_cache
 
         is_qwen_fn = "qwen3.8-fn" in m.lower() or "flash-next" in m.lower()
+        is_qwen4 = "qwen4" in m.lower()
         is_qwen_27b = "27b" in m.lower() or "qwen35" in m.lower()
-        if not is_qwen_fn:
-            # Drop Qwen3.8-Flash-Next-specific engine flags for other architectures
+        if not (is_qwen_fn or is_qwen4):
+            # Drop qwen4exp-specific engine flags for other architectures
             for k in ("resident-experts", "expert-profile-save", "prefill", "peer-reserve-mib", "expert-cache"):
                 eng.pop(k, None)
-        if (is_qwen_fn or is_qwen_27b) and kv_res > 0:
+        elif is_qwen4:
+            eng["expert-profile-save"] = f"/data/.cache/basalt/learned-{alias or 'qwen4'}.prof"
+        if (is_qwen_fn or is_qwen4 or is_qwen_27b) and kv_res > 0:
             eng["kv-resident"] = kv_res
         else:
             eng.pop("kv-resident", None)

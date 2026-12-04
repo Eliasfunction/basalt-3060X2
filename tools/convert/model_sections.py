@@ -251,7 +251,7 @@ class Dense:
     """The `dense` section: `plan` validates every tensor first, `chunks` streams the pool and fills `rows` and `records`,
         `index_text` is the `dense.index`."""
 
-    def __init__(self, model: SourceModel, compat_bf16: bool = False, arch=QWEN, only=None):
+    def __init__(self, model: SourceModel, compat_bf16: bool = False, arch=QWEN, only=None, force_native=None):
         """`only`: a predicate on tensor names; the tensors it rejects are not in this pool."""
         self.model = model
         self.arch = arch
@@ -266,7 +266,7 @@ class Dense:
                 continue
             form = arch.form_of(name)
             # quantized tensors are served from the source unless the pool needs them dequantized (--compat-bf16)
-            native = t.type_name not in FLOAT and arch.native(name, t.type_name)
+            native = (force_native is not None and name in force_native) or (t.type_name not in FLOAT and arch.native(name, t.type_name))
             # a row gives the first dimension and the rest flattened; meta.tensors has a served tensor's own shape
             if t.type_name not in FLOAT and not native and not compat_bf16:
                 problems.append(f"{name} is {t.type_name}, but the engine requires {form}; use --compat-bf16")
@@ -583,17 +583,25 @@ class Mtp:
     def dense_index(self) -> bytes:
         return ("\n".join(self.dense_lines) + "\n").encode("utf-8")
 
+    def _expert_dims(self) -> tuple[int, int, int]:
+        gu_t, dn_t = (self.manifest[n] for n in MTP_EXPERTS)
+        ne, ff2, h = gu_t["shape"]
+        ff = ff2 // 2
+        if ff2 != 2 * ff or dn_t["shape"] != [ne, h, ff]:
+            raise ConvertError(f"unexpected drafter expert shapes {gu_t['shape']} {dn_t['shape']}")
+        return ne, h, ff
+
     @property
     def expert_bytes(self) -> int:
-        return MTP_NE * 3 * (MTP_H * MTP_FF * 18 // 64)
+        ne, h, ff = self._expert_dims()
+        return ne * 3 * (h * ff * 18 // 64)
 
     def expert_chunks(self, pool=None, depth: int = 16):
-        """512 blobs, one per expert; each expert is quantized to Q2_0 on its own, so the memory stays small."""
+        """One blob per expert; each expert is quantized to Q2_0 on its own, so the memory stays small."""
+        ne, h, ff = self._expert_dims()
         gu_t, dn_t = (self.manifest[n] for n in MTP_EXPERTS)
-        if gu_t["shape"] != [MTP_NE, 2 * MTP_FF, MTP_H] or dn_t["shape"] != [MTP_NE, MTP_H, MTP_FF]:
-            raise ConvertError(f"unexpected drafter expert shapes {gu_t['shape']} {dn_t['shape']}")
         gu_path, dn_path = str(self.src / gu_t["file"]), str(self.src / dn_t["file"])
-        jobs = ((gu_path, dn_path, MTP_H, MTP_FF, e) for e in range(MTP_NE))
+        jobs = ((gu_path, dn_path, h, ff, e) for e in range(ne))
         if pool is not None:
             yield from bounded_imap(pool, _mtp_expert_job, jobs, depth)
             return

@@ -73,7 +73,7 @@ bool Verifier::gs_decide(const WeightTable& wt, const ModelGeometry& g, int dev0
         if (is_qsa_layer(g, l)) continue;
         const LayerView v(wt, l);
         const WeightRef *q = v.get("attn_qkv.weight"), *z = v.get("attn_gate.weight"), *o = v.get("ssm_out.weight");
-        if (!q || !z || !o) return false;
+        if (!q || !z || !o || !q->native_data || !z->native_data || !o->native_data) { g_gs_off = true; return false; }
         bm += (double) basalt::kernels::native_mmvq_weight_bytes(q->native_type, (int) N, (int) C1) +
               (double) basalt::kernels::native_mmvq_weight_bytes(z->native_type, (int) N, (int) Z1) +
               (double) basalt::kernels::native_mmvq_weight_bytes(o->native_type, (int) Z1, (int) N);
@@ -104,7 +104,7 @@ int64_t Verifier::gs_cuda0_bytes(const WeightTable& wt, const ModelGeometry& g, 
         if (is_qsa_layer(g, l)) continue;
         const LayerView v(wt, l);
         const WeightRef *q = v.get("attn_qkv.weight"), *z = v.get("attn_gate.weight"), *o = v.get("ssm_out.weight");
-        if (!q || !z || !o) return 0;
+        if (!q || !z || !o || !q->native_data || !z->native_data || !o->native_data) return 0;
         b += (int64_t) basalt::kernels::native_mmvq_weight_bytes(q->native_type, (int) N, (int) C0) +
              (int64_t) basalt::kernels::native_mmvq_weight_bytes(z->native_type, (int) N, (int) Z0) +
              (int64_t) basalt::kernels::native_mmvq_weight_bytes(o->native_type, (int) Z0, (int) N);
@@ -124,7 +124,7 @@ int64_t Verifier::gs_peer_bytes(const WeightTable& wt, const ModelGeometry& g, i
         if (is_qsa_layer(g, l)) continue;
         const LayerView v(wt, l);
         const WeightRef *q = v.get("attn_qkv.weight"), *z = v.get("attn_gate.weight"), *o = v.get("ssm_out.weight");
-        if (!q || !z || !o) return 0;
+        if (!q || !z || !o || !q->native_data || !z->native_data || !o->native_data) return 0;
         b += (int64_t) basalt::kernels::native_mmvq_weight_bytes(q->native_type, (int) N, (int) C1) +
              (int64_t) basalt::kernels::native_mmvq_weight_bytes(z->native_type, (int) N, (int) Z1) +
              (int64_t) basalt::kernels::native_mmvq_weight_bytes(o->native_type, (int) Z1, (int) N) +
