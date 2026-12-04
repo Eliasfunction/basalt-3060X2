@@ -249,7 +249,13 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
     }
     const auto t1 = Clock::now();
     // A window holds the last pick and the drafts after it, from the drafter or from the expected continuation.
-    const int cap = sess->max_window();
+    const int max_rows = sess->max_window();
+    // --diag-logits: a file's row i is the distribution the pick at token i came from, and a session owes
+    // DecodeRequest::logits the logits of one row - the window's last - so a drafted window would leave the file's later
+    // slots unwritten and its earlier ones the wrong position. One row per window keeps every row of the dump real.
+    const bool logits_only = g_diag_logits && max_rows > 1;
+    if (logits_only) basalt::log::info("basalt generate", "--diag-logits: no drafting, one row per window");
+    const int cap = logits_only ? 1 : max_rows;
     std::vector<int32_t> window((size_t) cap), rows((size_t) cap), drafts((size_t) cap);
     std::vector<float> conf((size_t) cap);
     std::vector<float> diag_rows;
@@ -303,6 +309,8 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
         dr.sampling = &window_sp;
         window_sp.counter = (uint64_t) made;   // row 0 draws token number `made`, so a seed gives one text at any window
         (T > 1 ? dr.row_tokens : dr.next_token) = rows.data();
+        int tree_acc = -1;
+        if (T > 1) dr.tree_accepted = &tree_acc;
         if (g_diag_logits && T == 1) {
             diag_rows.resize((size_t) g_n_vocab);
             dr.logits = diag_rows.data();
@@ -316,7 +324,11 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
         ms_draft += std::chrono::duration<double, std::milli>(w1 - w0).count();
         ms_verify += std::chrono::duration<double, std::milli>(w2 - w1).count();
         int a = 0;
-        while (a < T - 1 && window[(size_t) a + 1] == rows[(size_t) a]) ++a;
+        if (tree_acc >= 0) {
+            a = tree_acc;
+        } else {
+            while (a < T - 1 && window[(size_t) a + 1] == rows[(size_t) a]) ++a;
+        }
         ++windows;
         offered += T - 1;
         accepted += a;
@@ -366,10 +378,15 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
             by += (k ? " " : "") + std::to_string(accepted_at[(size_t) k]) + "/" + std::to_string(offered_at[(size_t) k]);
         basalt::log::info("basalt generate", "drafts accepted by position: %s", by.c_str());
     }
-    if (cap > 1)
-        basalt::log::info("basalt generate", "windows %lld of %.2f tokens: %lld of %lld drafts accepted, %lld picks differ from the oracle; draft %.2f ms, verify %.2f ms per window",
+    if (cap > 1) {
+        // Only a teacher run (--diag-teacher over a --spec-oracle) compares picks with an expected text: without it the
+        // count would sit at 0 and read as a check that never ran.
+        const std::string oracle_clause =
+            !teacher ? std::string() : ", " + std::to_string(differ) + " picks differ from the oracle";
+        basalt::log::info("basalt generate", "windows %lld of %.2f tokens: %lld of %lld drafts accepted%s; draft %.2f ms, verify %.2f ms per window",
                           (long long) windows, windows ? (double) (accepted + windows) / (double) windows : 0.0, (long long) accepted,
-                          (long long) offered, (long long) differ, windows ? ms_draft / (double) windows : 0.0, windows ? ms_verify / (double) windows : 0.0);
+                          (long long) offered, oracle_clause.c_str(), windows ? ms_draft / (double) windows : 0.0, windows ? ms_verify / (double) windows : 0.0);
+    }
     return 0;
 }
 
@@ -435,6 +452,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.peer_reserve_mib = o.peer_reserve_mib;
         lreq.prompt_skip = !o.no_prompt_skip;
         lreq.vram_reserve_mib = o.vram_reserve_given ? o.vram_reserve_mib : 0;
+        lreq.vram_reserve_given = o.vram_reserve_given;
         lreq.spec = o.spec;
         lreq.draft = o.spec >= 2 && o.spec_oracle.empty();
         lreq.drafter_device = o.drafter_device;
@@ -459,6 +477,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         std::vector<int64_t> stop;
         if (o.stop_eos) stop = o.eos_ids;
         if (started.model->context() != 0) o.max_context = started.model->context();
+        if (o.batch > 0) o.batch = (int) started.sessions.size();   // a model may make fewer slots than asked (the memory left)
         if (o.serve) return basalt::program::serve::run_session(o, model_file, *adapter, started);
         if (o.diag_batch_check) {   // every session's windows alone against the same windows batched, bitwise
             if (o.tokens.empty()) return fatal_start_error("empty prompt: supply --tokens or --tokens-file");
@@ -471,7 +490,16 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
             std::printf("%s", bc.report.c_str());
             if (!r.ok()) return fatal_start_error(r.message);
             std::printf("batch check: %d windows compared, %d differ: %s\n", bc.compared, bc.differ, bc.differ ? "FAILED" : "PASSED");
-            return bc.differ ? 1 : 0;
+            if (bc.differ) return 1;
+            // a prompt read beside decode windows: neither changes the other's bits (a model whose grid chunks read between the
+            // rounds, not beside them, has no such step)
+            if (ss.size() < 3 || ss[0]->prefill_window_rows() <= 0 || ss[0]->prefill_beside_rows() > ss[0]->prefill_window_rows()) return 0;
+            basalt::model::BatchCheck mc;
+            const basalt::model::Result mr = basalt::model::check_mixed(ss.data(), (int) ss.size(), prompt, started.model->desc().n_vocab, mc);
+            std::printf("%s", mc.report.c_str());
+            if (!mr.ok()) return fatal_start_error(mr.message);
+            std::printf("mixed-step check: %d windows compared, %d differ: %s\n", mc.compared, mc.differ, mc.differ ? "FAILED" : "PASSED");
+            return mc.differ ? 1 : 0;
         }
         if (o.diag_gpu_same) return fatal_start_error("--diag-gpu-same: this model does not run a layer split with both stages on one GPU");
         if (o.diag_gpu_check) {   // the prompt and its greedy steps recorded, and compared with a reference run's trace
