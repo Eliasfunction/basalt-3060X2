@@ -103,7 +103,6 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if ((int64_t) d.act_multi.size() < n_tok) d.act_multi.resize((size_t) std::max<int64_t>(n_tok, MAXT));
     const ExpertLayout& lay = expert_layout();
     const bool native = lay.native;
-    const int64_t H = native ? lay.fmt[(size_t) d.layers].n_embd : basalt::kernels::cpu::H;
     const size_t act_stride = native ? native_act_stride() : 0;   // an EXL3 layer's activation is its floats
     const int64_t H = (int64_t) lay.fmt[(size_t) d.layers].n_embd;   // the model's width: x_f's and out's row stride
     if (native && d.nact_multi.size() < (size_t) std::max<int64_t>(n_tok, MAXT) * act_stride)
