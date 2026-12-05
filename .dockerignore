@@ -8,3 +8,4 @@ models
 **/*.basalt
 **/*.tar.gz
 **/*.zip
+cache

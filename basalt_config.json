@@ -2,7 +2,7 @@
   "version": 2,
   "models": [
     {
-      "model": "/models/Qwen3.8-FN-NVFP4-DQ8.basalt",
+      "model": "/models/Qwen3.8-FN-UD-Q4_K_XL.basalt",
       "alias": "qwen3.8-flash-next",
       "gpu": "0,1",
       "gpu-mode": "peer",
@@ -29,6 +29,8 @@
   "server": {
     "host": "0.0.0.0",
     "port": 8080,
-    "allowed-host": ["*"]
+    "allowed-host": [
+      "*"
+    ]
   }
 }

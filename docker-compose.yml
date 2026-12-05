@@ -24,7 +24,7 @@ services:
       - NVIDIA_VISIBLE_DEVICES=all
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility
       - API_KEY=${API_KEY:-}
-      - MODEL=${MODEL:-Qwen3.8-FN-NVFP4-DQ8}
+      - MODEL=${MODEL:-Qwen3.8-FN-UD-Q4_K_XL}
       - MODEL_ALIAS=${MODEL_ALIAS:-qwen3.8-flash-next}
       - GPU_MODE=${GPU_MODE:-peer}
       - GPU_SHARE=${GPU_SHARE:-}
@@ -52,7 +52,7 @@ services:
                 v = v.split("#", 1)[0]
             return v.strip()
 
-        m = env_clean("MODEL", "Qwen3.8-FN-NVFP4-DQ8")
+        m = env_clean("MODEL", "Qwen3.8-FN-UD-Q4_K_XL")
         if not m.endswith(".basalt"):
             m += ".basalt"
         alias = env_clean("MODEL_ALIAS", "")
