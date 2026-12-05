@@ -62,7 +62,11 @@ inline __m256 sum_i16_pairs_float(const __m256i x) {
     return _mm256_cvtepi32_ps(_mm256_madd_epi16(ones, x));
 }
 inline __m256 mul_sum_us8_pairs_float(const __m256i ax, const __m256i sy) {
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+    return _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(_mm256_setzero_si256(), ax, sy));
+#else
     return sum_i16_pairs_float(_mm256_maddubs_epi16(ax, sy));
+#endif
 }
 
 alignas(32) const uint8_t k_shuffle_k4[256] = {
