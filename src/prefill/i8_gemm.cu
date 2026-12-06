@@ -126,6 +126,7 @@ __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^
 
 template <class C>
 __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ Args p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     extern __shared__ __align__(1024) unsigned char raw[];
     unsigned char* act = raw;
     unsigned char* wt = raw + C::ACT;
@@ -279,6 +280,9 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                 }
             }
     });
+#else
+    (void) p;
+#endif
 }
 
 // The splits' sums of a split-K product added (exact in int32, so in any order) and stored as the GEMM's epilogue would:

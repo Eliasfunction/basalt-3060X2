@@ -1302,6 +1302,7 @@ __device__ __forceinline__ void fence_reads() { asm volatile("fence.proxy.async.
 template <bool GATE>
 __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_constant__ Maps maps,
                                                                   const __grid_constant__ Args a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     using S = Shape<GATE>;
     const int row_tiles = a.rows / S::features;
     const int32_t* const bo = GATE ? a.blk_gate : a.blk_off;
@@ -1512,6 +1513,9 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
             }
         }
     }
+#else
+    (void) maps; (void) a;
+#endif
 }
 
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
