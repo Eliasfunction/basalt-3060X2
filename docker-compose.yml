@@ -39,6 +39,9 @@ services:
       - PLE_IO=${PLE_IO:-}
       - HANJA_FILTER=${HANJA_FILTER:-OFF}
       - HANJA_PENALTY=${HANJA_PENALTY:-5.0}
+      - REFUSAL=${REFUSAL:-OFF}
+      - REFUSAL_SCALE=${REFUSAL_SCALE:-1.0}
+      - REFUSAL_VECTOR=${REFUSAL_VECTOR:-Qwen3.8-Flash-Next-experimental-speed-projection.gguf}
     entrypoint:
       - /bin/sh
       - -c
@@ -69,6 +72,9 @@ services:
         ple_io = env_clean("PLE_IO", "").lower()
         hanja_raw = env_clean("HANJA_FILTER", "OFF").upper()
         hanja_pen = env_clean("HANJA_PENALTY", "5.0") or "5.0"
+        refusal_raw = env_clean("REFUSAL", "OFF").upper()
+        refusal_scale = env_clean("REFUSAL_SCALE", "1.0") or "1.0"
+        refusal_vec = env_clean("REFUSAL_VECTOR", "Qwen3.8-Flash-Next-experimental-speed-projection.gguf") or "Qwen3.8-Flash-Next-experimental-speed-projection.gguf"
 
         with open("/data/basalt_config.json") as f:
             cfg = json.load(f)
@@ -126,15 +132,26 @@ services:
         else:
             mdl.pop("vision", None)
 
+        for k in ("control-vector", "control-vector-scaled", "control-vector-layer-range", "cvec-mode", "cvec-dir"):
+            eng.pop(k, None)
+        refusal_on = is_qwen_fn and refusal_raw in ("ON", "TRUE", "1")
+        if refusal_on:
+            vec_path = refusal_vec if refusal_vec.startswith("/") else ("/models/" + refusal_vec)
+            eng["control-vector-scaled"] = f"{vec_path}:{refusal_scale}"
+            eng["control-vector-layer-range"] = [4, 44]
+            eng["cvec-mode"] = "project"
+            eng["cvec-dir"] = "per-layer"
+
         with open("/tmp/basalt_config.json", "w") as f:
             json.dump(cfg, f, indent=2)
 
         alias_str = mdl.get("alias", "-")
         hanja_str = ("ON(-" + hanja_pen + ")") if hanja_raw in ("ON", "TRUE", "1") else "OFF"
+        refusal_str = f"ON(project,scale={refusal_scale},4..44)" if refusal_on else "OFF"
         print(
             f"[entrypoint] model=/models/{m} alias={alias_str} gpu-mode={gpu_mode} parallel={par} "
             f"max-context={max_len} kv={kv_cache} spec={spec_mode}(win={eng.get("spec", "default")}) "
-            f"vision={mdl.get("vision", "off")} ple-io={eng.get("ple-io", "direct")} drafter={eng.get("drafter", "auto")} hanja={hanja_str}",
+            f"vision={mdl.get("vision", "off")} ple-io={eng.get("ple-io", "direct")} drafter={eng.get("drafter", "auto")} hanja={hanja_str} refusal={refusal_str}",
             flush=True,
         )
         '
