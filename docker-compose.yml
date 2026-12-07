@@ -17,7 +17,7 @@ services:
     ports:
       - "${BASALT_PORT:-8080}:8080"
     volumes:
-      - ${MODELS_DIR:-/mnt2/adamant/models}:/models:ro
+      - ${MODELS_DIR:-/mnt2/basalt/models}:/models:ro
       - ./basalt_config.json:/data/basalt_config.json:ro
       - ./data/control-vectors:/data/control-vectors:ro
       - ./cache:/data/.cache/basalt

@@ -54,7 +54,7 @@
 sudo docker run --rm \
   -v /mnt2/basalt/tools:/opt/basalt/tools:ro \
   -v /mnt2/models:/mnt2/models:ro \
-  -v /mnt2/adamant/models:/mnt2/adamant/models \
+  -v /mnt2/basalt/models:/mnt2/basalt/models \
   --entrypoint /opt/basalt/.venv/bin/python3 basalt:sm86 \
   /opt/basalt/tools/convert/convert.py \
   --gguf /mnt2/models/Qwen4-35B-A3B-GGUF/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
@@ -62,7 +62,7 @@ sudo docker run --rm \
   --no-draft \
   --mtp-source /mnt2/models/Qwen4-35B-A3B-MTP \
   --compat-bf16 \
-  --out /mnt2/adamant/models/Qwen4-35B-A3B-UD-Q4_K_XL.basalt --force
+  --out /mnt2/basalt/models/Qwen4-35B-A3B-UD-Q4_K_XL.basalt --force
 ```
 
 #### Q8 (`UD-Q8_K_XL` → `57.45 GiB`, 17 sections)
@@ -70,7 +70,7 @@ sudo docker run --rm \
 sudo docker run --rm \
   -v /mnt2/basalt/tools:/opt/basalt/tools:ro \
   -v /mnt2/models:/mnt2/models:ro \
-  -v /mnt2/adamant/models:/mnt2/adamant/models \
+  -v /mnt2/basalt/models:/mnt2/basalt/models \
   --entrypoint /opt/basalt/.venv/bin/python3 basalt:sm86 \
   /opt/basalt/tools/convert/convert.py \
   --gguf /mnt2/models/Qwen4-35B-A3B-GGUF/UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf \
@@ -78,7 +78,7 @@ sudo docker run --rm \
   --no-draft \
   --mtp-source /mnt2/models/Qwen4-35B-A3B-MTP \
   --compat-bf16 --dense-q8-0 \
-  --out /mnt2/adamant/models/Qwen4-35B-A3B-UD-Q8_K_XL.basalt --force
+  --out /mnt2/basalt/models/Qwen4-35B-A3B-UD-Q8_K_XL.basalt --force
 ```
 
 ### 3.3 `.env` 예시 및 기동 명령어

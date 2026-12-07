@@ -194,7 +194,7 @@ git clone https://github.com/giocom/basalt-3060X2.git
 cd basalt-3060X2
 
 # 모델 폴더 지정 후 한 번에 환경파일 생성 + 한국어 draft_vocab 패치 + 이미지 빌드 + 기동
-MODELS_DIR=/mnt2/adamant/models ./setup-3060x2.sh qwen3.8-flash-next
+MODELS_DIR=/mnt2/basalt/models ./setup-3060x2.sh qwen3.8-flash-next
 
 # 다른 모델 프로파일로 기동 (이미지가 이미 있으면 SKIP_BUILD=1)
 SKIP_BUILD=1 ./setup-3060x2.sh inkling-2-mini
@@ -203,13 +203,13 @@ SKIP_BUILD=1 ./setup-3060x2.sh inkling-2-mini
 ### 6.2 한국어 `draft_vocab` 단독 점검 / 패치 / 복구 (`tools/patch_ko_draft_vocab.py`)
 ```bash
 # 1) 현재 커버리지 확인 (읽기 전용)
-python3 tools/patch_ko_draft_vocab.py /mnt2/adamant/models/Qwen3.8-FN-NVFP4-DQ8.basalt --check
+python3 tools/patch_ko_draft_vocab.py /mnt2/basalt/models/Qwen3.8-FN-NVFP4-DQ8.basalt --check
 
 # 2) 한글 전체 n_base 승격 패치 (컨테이너 중지 후 실행, 자동 백업)
-sudo python3 tools/patch_ko_draft_vocab.py /mnt2/adamant/models/Qwen3.8-FN-NVFP4-DQ8.basalt --apply
+sudo python3 tools/patch_ko_draft_vocab.py /mnt2/basalt/models/Qwen3.8-FN-NVFP4-DQ8.basalt --apply
 
 # 3) 원본 복구 필요 시
-sudo python3 tools/patch_ko_draft_vocab.py /mnt2/adamant/models/Qwen3.8-FN-NVFP4-DQ8.basalt --restore
+sudo python3 tools/patch_ko_draft_vocab.py /mnt2/basalt/models/Qwen3.8-FN-NVFP4-DQ8.basalt --restore
 ```
 
 ---
@@ -248,8 +248,8 @@ sudo python3 tools/patch_ko_draft_vocab.py /mnt2/adamant/models/Qwen3.8-FN-NVFP4
 ### 7.5 `Qwen4-35B-A3B` (DFlash2) 한국어 `draft_vocab` 패치
 - `v0.7.0+`부터 DFlash2도 `mtp/draft_vocab`의 `n_base`를 기본 후보군으로 스코어링(`ef1803b2c`)하므로, `Qwen4-35B-A3B-NVFP4.basalt`에도 동일한 한글 승격 패치를 적용하면 한국어 속도가 크게 개선됩니다:
   ```bash
-  sudo python3 tools/patch_ko_draft_vocab.py /mnt2/adamant/models/Qwen4-35B-A3B-NVFP4.basalt --apply \
-    --backup-dir /mnt2/adamant/models/draft_vocab_backup_qwen4_nvfp4
+  sudo python3 tools/patch_ko_draft_vocab.py /mnt2/basalt/models/Qwen4-35B-A3B-NVFP4.basalt --apply \
+    --backup-dir /mnt2/basalt/models/draft_vocab_backup_qwen4_nvfp4
   ```
 - **실측 효과 (`qwen4-nvfp4-p1`, `n_base` 40,282 → 47,053, 한글 +6,771개)**:
   - 한국어 수락률(`acc`): `31~40%` → **`54%`**, 한국어 디코드: `51.1~57.2 tok/s` → **`69.2~76.9 tok/s` (+30~35%)** (코드/영어 구간은 `90~111+ tok/s`).

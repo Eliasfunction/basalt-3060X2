@@ -6,7 +6,7 @@
 #     profile: qwen3.8-flash-next (default) | inkling-2-mini | qwen3.8-27b
 #
 # Optional environment variables:
-#   MODELS_DIR=/mnt2/adamant/models   Directory containing .basalt model files
+#   MODELS_DIR=/mnt2/basalt/models   Directory containing .basalt model files
 #   API_KEY=<your-key>                API key written to newly created .env.* files
 #   SKIP_BUILD=1                      Skip `docker compose build` if basalt:sm86 already exists
 #   SKIP_KO_PATCH=1                   Skip Korean draft_vocab n_base patch
@@ -17,7 +17,7 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$REPO_DIR"
 
 PROFILE="${1:-qwen3.8-flash-next}"
-MODELS_DIR="${MODELS_DIR:-/mnt2/adamant/models}"
+MODELS_DIR="${MODELS_DIR:-/mnt2/basalt/models}"
 
 echo "============================================================"
 echo " Basalt 2x RTX 3060 (sm_86) One-Shot Setup"
