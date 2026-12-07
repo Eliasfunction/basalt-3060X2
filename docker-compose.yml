@@ -42,7 +42,7 @@ services:
       - HANJA_PENALTY=${HANJA_PENALTY:-5.0}
       - REFUSAL=${REFUSAL:-OFF}
       - REFUSAL_SCALE=${REFUSAL_SCALE:-1.0}
-      - REFUSAL_VECTOR=${REFUSAL_VECTOR:-Qwen3.8-Flash-Next-experimental-speed-projection.gguf}
+      - REFUSAL_VECTOR=${REFUSAL_VECTOR:-}
     entrypoint:
       - /bin/sh
       - -c
@@ -75,7 +75,7 @@ services:
         hanja_pen = env_clean("HANJA_PENALTY", "5.0") or "5.0"
         refusal_raw = env_clean("REFUSAL", "OFF").upper()
         refusal_scale = env_clean("REFUSAL_SCALE", "1.0") or "1.0"
-        refusal_vec = env_clean("REFUSAL_VECTOR", "Qwen3.8-Flash-Next-experimental-speed-projection.gguf") or "Qwen3.8-Flash-Next-experimental-speed-projection.gguf"
+        refusal_vec = env_clean("REFUSAL_VECTOR", "")
 
         with open("/data/basalt_config.json") as f:
             cfg = json.load(f)
@@ -135,16 +135,21 @@ services:
 
         for k in ("control-vector", "control-vector-scaled", "control-vector-layer-range", "cvec-mode", "cvec-dir"):
             eng.pop(k, None)
-        refusal_on = is_qwen_fn and refusal_raw in ("ON", "TRUE", "1")
+        refusal_on = (is_qwen_fn or is_qwen4) and refusal_raw in ("ON", "TRUE", "1")
+        refusal_range = [12, 29] if is_qwen4 else [4, 44]
         if refusal_on:
-            if refusal_vec.startswith("/"):
-                vec_path = refusal_vec
-            elif os.path.exists("/models/" + refusal_vec):
-                vec_path = "/models/" + refusal_vec
+            vec_name = refusal_vec or (
+                "Qwen4-35B-A3B-refusal-projection.unit.gguf" if is_qwen4
+                else "Qwen3.8-Flash-Next-experimental-speed-projection.gguf"
+            )
+            if vec_name.startswith("/"):
+                vec_path = vec_name
+            elif os.path.exists("/models/" + vec_name):
+                vec_path = "/models/" + vec_name
             else:
-                vec_path = "/data/control-vectors/" + refusal_vec
+                vec_path = "/data/control-vectors/" + vec_name
             eng["control-vector-scaled"] = f"{vec_path}:{refusal_scale}"
-            eng["control-vector-layer-range"] = [4, 44]
+            eng["control-vector-layer-range"] = refusal_range
             eng["cvec-mode"] = "project"
             eng["cvec-dir"] = "per-layer"
 
@@ -153,7 +158,7 @@ services:
 
         alias_str = mdl.get("alias", "-")
         hanja_str = ("ON(-" + hanja_pen + ")") if hanja_raw in ("ON", "TRUE", "1") else "OFF"
-        refusal_str = f"ON(project,scale={refusal_scale},4..44)" if refusal_on else "OFF"
+        refusal_str = f"ON(project,scale={refusal_scale},{refusal_range[0]}..{refusal_range[1]})" if refusal_on else "OFF"
         print(
             f"[entrypoint] model=/models/{m} alias={alias_str} gpu-mode={gpu_mode} parallel={par} "
             f"max-context={max_len} kv={kv_cache} spec={spec_mode}(win={eng.get("spec", "default")}) "
