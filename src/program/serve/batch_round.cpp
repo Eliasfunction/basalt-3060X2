@@ -211,6 +211,17 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     else while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
     const int64_t ctx = slot_context(b);
     int emit_a = a;   // last row whose pick is emitted (-1 if grammar hits a dead end on row 0)
+    // Clamp at </think>/<think> BEFORE grammar scanning so sl.guard never consumes tokens past the boundary.
+    if (sl.hanja_enabled && (o.hanja_think_end >= 0 || o.hanja_think_start >= 0)) {
+        for (int i = 0; i <= emit_a; ++i) {
+            const int32_t y = out_[(size_t) i];
+            if ((!sl.in_answer && o.hanja_think_end >= 0 && y == o.hanja_think_end) ||
+                (sl.in_answer && o.hanja_think_start >= 0 && y == o.hanja_think_start)) {
+                emit_a = a = i;
+                break;
+            }
+        }
+    }
     if (sl.guard != nullptr && sl.guard->on()) {
         const basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
         const bool cont_ok = w.tree_acc < 0 && (!w.d.drawn_drafts || sp.greedy || sp.temperature <= 0.0f);
@@ -273,13 +284,9 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
             if (!sl.in_answer && o.hanja_think_end >= 0 && y == o.hanja_think_end) {
                 sl.in_answer = true;
                 slot_sampling[(size_t) b].hanja_filter = true;
-                emit_a = a = i;
-                break;
             } else if (sl.in_answer && o.hanja_think_start >= 0 && y == o.hanja_think_start) {
                 sl.in_answer = false;
                 slot_sampling[(size_t) b].hanja_filter = false;
-                emit_a = a = i;
-                break;
             }
         }
     }

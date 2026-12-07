@@ -135,6 +135,18 @@ Flow Request::decode_loop(B& b) {
             a = b.accept_drafts(T);
         }
         int emit_a = a;   // last row whose pick is emitted (< e0 if grammar hits a dead end on row e0)
+        // Clamp at </think>/<think> BEFORE grammar scanning so gguard never consumes tokens past the boundary.
+        if (ppl == nullptr && req_hanja_filter && !runtime_.o.hanja_mask.empty() && runtime_.o.hanja_penalty > 0.0f &&
+            (runtime_.o.hanja_think_end >= 0 || runtime_.o.hanja_think_start >= 0)) {
+            for (int i = e0; i <= emit_a; ++i) {
+                const int32_t y = outv[(size_t) i];
+                if ((!req_in_answer && runtime_.o.hanja_think_end >= 0 && y == runtime_.o.hanja_think_end) ||
+                    (req_in_answer && runtime_.o.hanja_think_start >= 0 && y == runtime_.o.hanja_think_start)) {
+                    emit_a = a = i;
+                    break;
+                }
+            }
+        }
         if (gguard != nullptr && gguard->on() && ppl == nullptr) {
             bool cont_ok = false;
             if constexpr (kSpec) cont_ok = e0 == 0 && b.can_continue_after_redraw(req_sp.greedy || req_temperature <= 0.0f);
@@ -187,13 +199,9 @@ Flow Request::decode_loop(B& b) {
                 if (!req_in_answer && runtime_.o.hanja_think_end >= 0 && y == runtime_.o.hanja_think_end) {
                     req_in_answer = true;
                     req_sp.hanja_filter = true;
-                    emit_a = a = i;
-                    break;
                 } else if (req_in_answer && runtime_.o.hanja_think_start >= 0 && y == runtime_.o.hanja_think_start) {
                     req_in_answer = false;
                     req_sp.hanja_filter = false;
-                    emit_a = a = i;
-                    break;
                 }
             }
         }
