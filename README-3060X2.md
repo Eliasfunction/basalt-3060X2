@@ -211,3 +211,57 @@ sudo python3 tools/patch_ko_draft_vocab.py /mnt2/adamant/models/Qwen3.8-FN-NVFP4
 # 3) 원본 복구 필요 시
 sudo python3 tools/patch_ko_draft_vocab.py /mnt2/adamant/models/Qwen3.8-FN-NVFP4-DQ8.basalt --restore
 ```
+
+---
+
+## 7. 최근 추가된 기능 및 업스트림 반영 (`v0.7.1` 기준)
+
+### 7.1 Basalt `v0.7.1` 업스트림 반영 및 `sm_86` 호환 가드 (`61ae8b3f`, `01063912`, `cc484813c`)
+- `jesdga95/basalt` `v0.7.0` ~ `v0.7.1` 최신 변경사항 반영:
+  - Qwen4-35B-A3B DFlash2 최적화, 프리필 성능 개선(`Qwen3.8-FN` 6.9K 프롬프트 기준 `892 ~ 1,039 tok/s`), KV/대화 캐시 관리 개선, 프리필 MoE 라우팅 버퍼 앨리어싱 수정(`97c10413`) 등.
+- 신규 Hopper/Blackwell(`sm_89+`/`sm_90+`/`sm_100+`) 전용 TMA·FP8·mbarrier 커널 7개 파일에 `sm_86` 컴파일 가드 추가:
+  - `src/kernels/cuda/gdn_prompt.cu` (`mbarrier.test_wait.parity` Ampere 분기)
+  - `include/basalt/kernels/fp8_tma/fp8_gemm.cuh`, `src/prefill/i8_gemm.cu`, `src/prefill/moe_fp4.cu`
+  - `src/models/qwen4exp/kernels/hc_fp8_mix.cu`, `src/models/qwen4exp/kernels/hc_fused.cu`, `src/models/qwen4exp/prefill/kernels_body.inc`
+
+### 7.2 Cascade Lake-X (VBMI 미지원 CPU) AVX-512 VNNI 패치 (`5427e4f9`)
+- **원인**: i9-10920X처럼 `AVX-512 VNNI`는 지원하지만 `AVX-512 VBMI`가 없는 CPU에서 `NVFP4`는 `cpu_avx512_vnni_ok()`로 AVX-512 VNNI를 쓰는 반면, `Q4_K`/`Q5_1`/`Q5_K`/`Q8_0` CPU 커널(`ggml_cpu_dispatch.cpp`, `kq_avx2.cpp`)은 VBMI를 요구해 `AVX-2`로 강등됨.
+- **수정**: `CMakeLists.txt`, `ggml_cpu_dispatch.cpp`, `kq_avx2.cpp`, `native_expert.cpp`에서 VBMI 없이 `AVX-512 VNNI`(`_mm256_dpbusd_epi32`)를 사용하도록 패치 (`kq_cpu_rows_test` bit-exact 0 diffs 검증 완료).
+- **효과**: `Qwen3.8-FN-UD-Q4_K_XL` 디코드 속도 `33.3 ~ 40.3 tok/s` → **`42.4 ~ 46.0 tok/s` (+15~25%)**.
+
+### 7.3 한자·일본어 가나 소프트 필터 (`HANJA_FILTER`, `HANJA_PENALTY`)
+- `</think>` 이후 **최종 답변 구간에서만** 2글자 이상 연속 한자(CJK) 및 일본어 가나(히라가나·가타카나) 토큰의 GPU logit에서 페널티를 감산(`src/kernels/cuda/sampler.cu`)해 한국어 답변에 중문/일문이 섞이는 현상을 억제합니다. (`<think>` 내부 사고 과정에는 적용되지 않음)
+- 완전 차단(`-inf`)이 아닌 소프트 페널티(기본 `-5.0`, 확률 약 $1/148$)이므로 사용자가 명시적으로 한자/일본어를 요청하면 여전히 출력 가능합니다.
+- 기동 로그에 `hanja=ON(-5.0)` 또는 `hanja=OFF`로 표시됩니다.
+
+### 7.4 거부 방향 투영 Control Vector (`REFUSAL`, `REFUSAL_SCALE`, `REFUSAL_VECTOR`) (`fcafd3942`, `b6de82d7f`, `3c2046039`)
+- 모델 가중치를 재변환하지 않고 추론 시 지정 레이어의 residual stream에서 거부 방향 성분만 직교 투영 제거($h' = h - s(h\cdot v)v$, `cvec-mode=project`)합니다.
+- 리포지토리 `data/control-vectors/`에 두 모델용 `.gguf` 벡터가 기본 번들되어 있으며, `docker-compose.yml`에서 모델에 따라 자동 선택됩니다:
+
+| 대상 모델 | 번들 파일 (`data/control-vectors/`) | 자동 적용 레이어 범위 | 기본 `REFUSAL_SCALE` |
+| :--- | :--- | :---: | :---: |
+| **Qwen3.8-Flash-Next** | `Qwen3.8-Flash-Next-experimental-speed-projection.gguf` (473 KB) | `[4, 44]` | `1.0` |
+| **Qwen4-35B-A3B** | `Qwen4-35B-A3B-refusal-projection.unit.gguf` (145 KB) | `[12, 29]` | `1.0` |
+
+- `.env`에 `REFUSAL=ON`만 추가하면 자동 적용되며, 기동 로그에 `refusal=ON(project,scale=1.0,4..44)` 또는 `refusal=ON(project,scale=1.0,12..29)` / `refusal=OFF`로 표시됩니다.
+
+### 7.5 `Qwen4-35B-A3B` (DFlash2) 한국어 `draft_vocab` 패치
+- `v0.7.0+`부터 DFlash2도 `mtp/draft_vocab`의 `n_base`를 기본 후보군으로 스코어링(`ef1803b2c`)하므로, `Qwen4-35B-A3B-NVFP4.basalt`에도 동일한 한글 승격 패치를 적용하면 한국어 속도가 크게 개선됩니다:
+  ```bash
+  sudo python3 tools/patch_ko_draft_vocab.py /mnt2/adamant/models/Qwen4-35B-A3B-NVFP4.basalt --apply \
+    --backup-dir /mnt2/adamant/models/draft_vocab_backup_qwen4_nvfp4
+  ```
+- **실측 효과 (`qwen4-nvfp4-p1`, `n_base` 40,282 → 47,053, 한글 +6,771개)**:
+  - 한국어 수락률(`acc`): `31~40%` → **`54%`**, 한국어 디코드: `51.1~57.2 tok/s` → **`69.2~76.9 tok/s` (+30~35%)** (코드/영어 구간은 `90~111+ tok/s`).
+
+### 7.6 `.env` 추가 환경변수 요약
+
+| 환경변수 | 기본값 | 설명 |
+| :--- | :---: | :--- |
+| `DRAFTER` | `auto` | 드래프터 지정 (`mtp`, `dflash2`, 비우면 자동) |
+| `PLE_IO` | `direct` | n-gram PLE 테이블 읽기 모드 (`direct`: NVMe+캐시, `ram`: RAM 상주) |
+| `HANJA_FILTER` | `OFF` | `ON` 시 `</think>` 이후 2글자 이상 한자·일본어 가나 소프트 페널티 활성화 |
+| `HANJA_PENALTY` | `5.0` | `HANJA_FILTER=ON` 시 감산할 logit 페널티 크기 |
+| `REFUSAL` | `OFF` | `ON` 시 모델별 거부 방향 투영 Control Vector 자동 적용 (`Qwen3.8-FN`, `Qwen4-35B-A3B`) |
+| `REFUSAL_SCALE` | `1.0` | Control Vector 투영 강도 ($1.0$ = 100% 직교 제거) |
+| `REFUSAL_VECTOR` | *(자동)* | 커스텀 `.gguf` 벡터 파일명/경로 지정 시 기본 번들 파일 대신 사용 |
