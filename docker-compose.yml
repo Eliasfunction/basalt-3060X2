@@ -19,6 +19,7 @@ services:
     volumes:
       - ${MODELS_DIR:-/mnt2/adamant/models}:/models:ro
       - ./basalt_config.json:/data/basalt_config.json:ro
+      - ./data/control-vectors:/data/control-vectors:ro
       - ./cache:/data/.cache/basalt
     environment:
       - NVIDIA_VISIBLE_DEVICES=all
@@ -136,7 +137,12 @@ services:
             eng.pop(k, None)
         refusal_on = is_qwen_fn and refusal_raw in ("ON", "TRUE", "1")
         if refusal_on:
-            vec_path = refusal_vec if refusal_vec.startswith("/") else ("/models/" + refusal_vec)
+            if refusal_vec.startswith("/"):
+                vec_path = refusal_vec
+            elif os.path.exists("/models/" + refusal_vec):
+                vec_path = "/models/" + refusal_vec
+            else:
+                vec_path = "/data/control-vectors/" + refusal_vec
             eng["control-vector-scaled"] = f"{vec_path}:{refusal_scale}"
             eng["control-vector-layer-range"] = [4, 44]
             eng["cvec-mode"] = "project"
