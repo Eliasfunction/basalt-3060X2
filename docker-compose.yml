@@ -43,6 +43,10 @@ services:
       - REFUSAL=${REFUSAL:-OFF}
       - REFUSAL_SCALE=${REFUSAL_SCALE:-1.0}
       - REFUSAL_VECTOR=${REFUSAL_VECTOR:-}
+      - FIT_MAX_TOKENS=${FIT_MAX_TOKENS:-ON}
+      - THINKING_LOOP_TOKENS=${THINKING_LOOP_TOKENS:-64}
+      - FORCE_CALL_ON_REOPEN=${FORCE_CALL_ON_REOPEN:-ON}
+      - CACHE_EVICTION=${CACHE_EVICTION:-value}
     entrypoint:
       - /bin/sh
       - -c
@@ -76,6 +80,9 @@ services:
         refusal_raw = env_clean("REFUSAL", "OFF").upper()
         refusal_scale = env_clean("REFUSAL_SCALE", "1.0") or "1.0"
         refusal_vec = env_clean("REFUSAL_VECTOR", "")
+        fit_max_raw = env_clean("FIT_MAX_TOKENS", "ON").upper()
+        think_loop = int(env_clean("THINKING_LOOP_TOKENS", "64") or "64")
+        cache_evict = env_clean("CACHE_EVICTION", "value").lower()
 
         with open("/data/basalt_config.json") as f:
             cfg = json.load(f)
@@ -153,6 +160,11 @@ services:
             eng["cvec-mode"] = "project"
             eng["cvec-dir"] = "per-layer"
 
+        mdl["fit-max-tokens"] = fit_max_raw in ("ON", "TRUE", "1")
+        mdl["thinking-loop-tokens"] = think_loop
+        if cache_evict in ("lru", "value"):
+            eng["conversation-cache-eviction"] = cache_evict
+
         with open("/tmp/basalt_config.json", "w") as f:
             json.dump(cfg, f, indent=2)
 
@@ -169,9 +181,13 @@ services:
         CLEAN_KEY=$(printf '%s' "$$API_KEY" | sed 's/#.*//' | tr -d '[:space:]')
         CLEAN_HF=$(printf '%s' "$$HANJA_FILTER" | sed 's/#.*//' | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')
         CLEAN_HP=$(printf '%s' "$$HANJA_PENALTY" | sed 's/#.*//' | tr -d '[:space:]')
+        CLEAN_FCR=$(printf '%s' "$$FORCE_CALL_ON_REOPEN" | sed 's/#.*//' | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')
         HF_ARGS=""
+        if [ "$$CLEAN_FCR" = "ON" ] || [ "$$CLEAN_FCR" = "TRUE" ] || [ "$$CLEAN_FCR" = "1" ]; then
+          HF_ARGS="$$HF_ARGS --force-call-on-reopen"
+        fi
         if [ "$$CLEAN_HF" = "ON" ] || [ "$$CLEAN_HF" = "TRUE" ] || [ "$$CLEAN_HF" = "1" ]; then
-          HF_ARGS="--hanja-filter --hanja-penalty $${CLEAN_HP:-5.0}"
+          HF_ARGS="$$HF_ARGS --hanja-filter --hanja-penalty $${CLEAN_HP:-5.0}"
         fi
         if [ -n "$$CLEAN_KEY" ]; then
           exec /opt/basalt/bin/basalt serve --config /tmp/basalt_config.json --host 0.0.0.0 --api-key "$$CLEAN_KEY" $$HF_ARGS
