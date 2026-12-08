@@ -128,7 +128,11 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             return false;
         };
         o.native_dense = !holds("attn_output.weight") && !holds("ssm_out.weight");
+#if BASALT_CUDA_CC < 100
+        o.hc_bf16 = !holds("hc_attn_down.weight");
+#else
         o.hc_bf16 = !hc_fp8 && !holds("hc_attn_down.weight");
+#endif
         basalt::core::NativeDense::set_served_elsewhere(std::move(i8_names));
     }
     const basalt::core::PackFiles pack_files = basalt::core::PackFiles::from(srcs);

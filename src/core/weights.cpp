@@ -229,6 +229,7 @@ bool WeightTable::load(const PackFiles& pack, void* arena_base, uint64_t arena_b
         // index kinds 4 (BF16) and 5 (F16) are copied and take the engine forms of kinds 1 and 3
         if (kind == 4 || kind == 5) {
             kind = kind == 4 ? (int) WeightKind::Bf16InF32 : (int) WeightKind::F16InF32;
+            r.raw16 = true;
         }
         r.kind = (WeightKind) kind;
         rows.push_back(r);
