@@ -1706,7 +1706,7 @@ const DevInfo& dev_info() {
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
             cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
             d.sms = sms;
-            d.ok = basalt::core::cuda_cc_is_ours(major, minor) && optin >= SMEM + 1024 &&
+            d.ok = major >= 9 && basalt::core::cuda_cc_is_ours(major, minor) && optin >= SMEM + 1024 &&
                    cudaMalloc((void**) &d.t10, ((size_t) NE + (size_t) sms * 2 * KT) * 4) == cudaSuccess &&
                    cudaMalloc((void**) &d.cn, (size_t) NSLOT * CN_SLOT * 4) == cudaSuccess &&
                    cudaMalloc((void**) &d.wide, (size_t) kWideSlots * kWideSlotBytes) == cudaSuccess &&
