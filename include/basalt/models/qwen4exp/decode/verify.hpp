@@ -889,5 +889,7 @@ bool hc_fp8_place(WeightTable& wt, int64_t lb, int64_t le, uint8_t* at, LoadPlan
 /// The draft layer's copy of `name` ("mtp." + its mtp/dense name) on the current device, registered with hc_fp8: its
 /// codes (the key its reads pass as the matrix), or nullptr (no such copy, or no VRAM).
 const uint8_t* hc_fp8_draft(const std::string& name, int rows, int cols, LoadPlan& reads);
+void hc8_defer_prepare(const uint16_t* w, int rows, int cols);
+void hc8_finish_pending();
 
 }  // namespace basalt::core

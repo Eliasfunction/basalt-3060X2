@@ -332,6 +332,15 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
                     if (t.dev == nullptr) { err = "mtp: no FP8 copy of " + t.name + " (the pack's hc_fp8 section)"; return false; }
                     tensors_.push_back(t);
                 }
+#if BASALT_CUDA_CC < 100
+            if (basalt::kernels::hc8_enabled()) {
+                const int HCn = (int) g.hc;
+                for (const char* p : {"attn_hyper_connection.", "mlp_hyper_connection.", "hyper_connection_mixer."}) {
+                    const uint16_t* wi = bf16((std::string(p) + "block_inject_weight.weight").c_str());
+                    if (wi != nullptr) hc8_defer_prepare(wi, HCn, D);
+                }
+            }
+#endif
         } else if (basalt::kernels::hc8_enabled()) {   // the draft layer's reads on 8-bit copies too
             const int LR = (int) g.hc_lr, D = (int) (g.hc * g.n_embd), HCn = (int) g.hc;
             for (const char* p : {"attn_hyper_connection.", "mlp_hyper_connection.", "hyper_connection_mixer."}) {
