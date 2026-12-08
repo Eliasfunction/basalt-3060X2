@@ -83,6 +83,7 @@ services:
         fit_max_raw = env_clean("FIT_MAX_TOKENS", "ON").upper()
         think_loop = int(env_clean("THINKING_LOOP_TOKENS", "64") or "64")
         cache_evict = env_clean("CACHE_EVICTION", "value").lower()
+        fcr_raw = env_clean("FORCE_CALL_ON_REOPEN", "ON").upper()
 
         with open("/data/basalt_config.json") as f:
             cfg = json.load(f)
@@ -174,7 +175,8 @@ services:
         print(
             f"[entrypoint] model=/models/{m} alias={alias_str} gpu-mode={gpu_mode} parallel={par} "
             f"max-context={max_len} kv={kv_cache} spec={spec_mode}(win={eng.get("spec", "default")}) "
-            f"vision={mdl.get("vision", "off")} ple-io={eng.get("ple-io", "direct")} drafter={eng.get("drafter", "auto")} hanja={hanja_str} refusal={refusal_str}",
+            f"vision={mdl.get("vision", "off")} ple-io={eng.get("ple-io", "direct")} drafter={eng.get("drafter", "auto")} hanja={hanja_str} refusal={refusal_str} "
+            f"fit-max={fit_max_raw} think-loop={think_loop} force-call={fcr_raw} evict={cache_evict}",
             flush=True,
         )
         '
