@@ -321,7 +321,11 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
                                                     std::make_tuple("input_mix_weight_up.weight", D, LR)}) {
                     Tensor t;
                     t.name = std::string(p) + m;
+#if BASALT_CUDA_CC < 100
+                    t.kind = "bf16";
+#else
                     t.kind = "fp8";
+#endif
                     t.rows = rows;
                     t.cols = cols;
                     t.dev = hc_fp8_draft("mtp." + t.name, rows, cols, plan);

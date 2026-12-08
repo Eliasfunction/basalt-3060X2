@@ -228,7 +228,6 @@ bool WeightTable::load(const PackFiles& pack, void* arena_base, uint64_t arena_b
         // 16-bit floats are stored as they are in the GGUF:
         // index kinds 4 (BF16) and 5 (F16) are copied and take the engine forms of kinds 1 and 3
         if (kind == 4 || kind == 5) {
-            r.raw16 = true;
             kind = kind == 4 ? (int) WeightKind::Bf16InF32 : (int) WeightKind::F16InF32;
         }
         r.kind = (WeightKind) kind;
@@ -492,6 +491,19 @@ bool WeightTable::add_fp8(const std::string& name, int64_t ne0, int64_t ne1, con
     r.ne1 = ne1;
     r.elements = ne0 * ne1;
     r.fp8_scales = scales;
+    return true;
+}
+
+bool WeightTable::add_bf16(const std::string& name, int64_t ne0, int64_t ne1, const void* data) {
+    if (table_.count(name) != 0) return false;
+    WeightRef& r = table_[name];
+    r.kind = WeightKind::Bf16InF32;
+    r.data = data;
+    r.resident = data != nullptr;
+    r.bytes = (uint64_t) ne0 * (uint64_t) ne1 * 2;
+    r.ne0 = ne0;
+    r.ne1 = ne1;
+    r.elements = ne0 * ne1;
     return true;
 }
 

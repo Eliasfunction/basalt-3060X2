@@ -772,10 +772,63 @@ Route route(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, Epilog
     return r;
 }
 
+void gemv_segmented_at(const Segment* seg, int nseg, int64_t w_cols, const void* act_codes, const float* a_scale,
+                       int64_t tokens, Epilogue epi, void* stream) {
+    if (tokens <= 0 || nseg < 1) return;
+    if (nseg > kMaxSegments || w_cols % 16 != 0 || tokens > kGemvMaxT) {
+        basalt::log::error("basalt", "i8 gemv: %d segments of %lld columns, %lld tokens", nseg, (long long) w_cols,
+                           (long long) tokens);
+        std::exit(1);
+    }
+    Args p{};
+    int64_t rows = 0;
+    for (int i = 0; i < nseg; ++i) {
+        const Segment& s = seg[i];
+        p.tm[1 + i].w[0] = (unsigned long long) (uintptr_t) s.w;
+        if (s.row_ids != nullptr && s.scales == nullptr) {
+            basalt::log::error("basalt", "i8 gemv: a row map takes the weight's own scales");
+            std::exit(1);
+        }
+        p.seg[i] = {s.scales ? s.scales : plane_scales(const_cast<void*>(s.w), s.rows, w_cols), s.dst, s.ld_dst, (int) s.rows, 0,
+                    s.row_ids};
+        rows += s.rows;
+    }
+    p.a_scale = a_scale;
+    p.nseg = nseg;
+    p.ntok = (int) tokens;
+    p.epi = (int) epi;
+    const unsigned grid = (unsigned) ((rows + GV_WARPS - 1) / GV_WARPS);
+    const cudaStream_t st = (cudaStream_t) stream;
+    switch (tokens) {
+    case 1: gemv_kernel<1><<<grid, GV_WARPS * 32, 0, st>>>(p, act_codes, w_cols); break;
+    case 2: gemv_kernel<2><<<grid, GV_WARPS * 32, 0, st>>>(p, act_codes, w_cols); break;
+    case 3: case 4: gemv_kernel<4><<<grid, GV_WARPS * 32, 0, st>>>(p, act_codes, w_cols); break;
+    default: gemv_kernel<8><<<grid, GV_WARPS * 32, 0, st>>>(p, act_codes, w_cols); break;
+    }
+    ck("gemv");
+}
+
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream,
                     void* ws, size_t ws_bytes) {
     if (tokens <= 0 || nseg < 1) return;
     if (tokens <= kGemvMaxT) return gemv_segmented(seg, nseg, w_cols, act, tokens, epi, stream);
+#if BASALT_CUDA_CC < 90
+    {
+        const float* a_sc = plane_scales(const_cast<void*>(act), tokens, w_cols);
+        const size_t esz = epi == Epilogue::StoreBF16 ? 2 : 4;
+        for (int64_t t0 = 0; t0 < tokens; t0 += kGemvMaxT) {
+            const int64_t m = std::min<int64_t>(kGemvMaxT, tokens - t0);
+            Segment sl[kMaxSegments];
+            for (int i = 0; i < nseg; ++i) {
+                sl[i] = seg[i];
+                sl[i].dst = static_cast<uint8_t*>(seg[i].dst) + (size_t) t0 * (size_t) seg[i].ld_dst * esz;
+            }
+            gemv_segmented_at(sl, nseg, w_cols, static_cast<const uint8_t*>(act) + (size_t) t0 * (size_t) w_cols,
+                              a_sc + t0, m, epi, stream);
+        }
+        return;
+    }
+#endif
     for (int i = 0; i < nseg; ++i)
         if (seg[i].row_ids != nullptr) {
             basalt::log::error("basalt", "i8 gemm: a row map over %lld tokens (the few-token form only)", (long long) tokens);
