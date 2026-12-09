@@ -254,7 +254,7 @@ __global__ void __launch_bounds__(UP_THREADS) hc8_up_kernel(Hc8Gr p) { hc8_up(p,
 //         writes lo and inject.
 //   up:   (lr 256, hc 4) a warp per output column d; lane l takes stream l / 8, group l % 8 of the column's row.
 constexpr int SW = 1024;                        // columns per slice: 32 lanes x one group
-constexpr int RB = 16;                          // rows per down block
+constexpr int RB = 24;                          // rows per down block
 constexpr int DS_THREADS = 256;
 constexpr int DS_RPW = RB / (DS_THREADS / 32);  // rows per warp
 constexpr int kMaxSlices = 10;                  // hc * n_embd up to 10240
@@ -351,12 +351,16 @@ __global__ void __launch_bounds__(DS_THREADS) hc8_down_split_kernel(Hc8Gr p, int
 // also writes rs).  The same arithmetic for every block of a slice, so the row blocks agree on rs.
 __device__ float g_hc8_ss[kPool][kMaxRB][kMaxSlices][MT];
 
-__global__ void __launch_bounds__(DS_THREADS) hc8_down_norm_kernel(Hc8Gr p, int pool) {
-    __shared__ float xs[MT][G8][33];
-    __shared__ float red[DS_THREADS / 32][MT];
-    __shared__ float rs_sm[MT][MAX_HC];
-    __shared__ bool last;
-    const int s = blockIdx.x, rb = blockIdx.y, S = (int) gridDim.x;
+struct DownSmem {
+    float xs[MT][G8][33];
+    float red[DS_THREADS / 32][MT];
+    float rs_sm[MT][MAX_HC];
+};
+
+// block (slice s, row block rb) of the down projection: the slice's partial row sums and its sums of squares
+__device__ __forceinline__ void down_norm_tile(const Hc8Gr& p, int pool, int s, int rb, DownSmem& sm) {
+    float (&xs)[MT][G8][33] = sm.xs;
+    float (&red)[DS_THREADS / 32][MT] = sm.red;
     const int nrows = p.lr + p.ninj, cb = s * SW, D = p.n * p.hc, cs = cb / p.n;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int col0 = cb + lane * G8, g = col0 / G8;
@@ -387,36 +391,43 @@ __global__ void __launch_bounds__(DS_THREADS) hc8_down_norm_kernel(Hc8Gr p, int 
         }
     }
     // R' = R + bo * 2 sigmoid(inj_prev / hc) for the slice, staged; its squares summed per token
-    // thread k4 takes the slice's float4 k4 of every token (DS_THREADS == SW / 4); every token's loads first
+    // thread k4 takes the slice's float4 k4 of every token (DS_THREADS == SW / 4)
     static_assert(DS_THREADS == SW / 4, "one float4 of the slice a thread");
     const int k4 = threadIdx.x;
-    float4 rv[MT], bv[MT];
-    float wgt[MT];
+    float sq[MT];
+    {   // every token's loads before any of them is used (a block a wave: the registers are there)
+        float4 rv[MT], bv[MT];
+        float iv[MT];
 #pragma unroll
-    for (int t = 0; t < MT; ++t) {
-        if (t < p.T) {
-            rv[t] = reinterpret_cast<const float4*>(p.R[t] + cb)[k4];
-            if (p.apply) {
-                bv[t] = reinterpret_cast<const float4*>(p.bo[t] + (cb - cs * p.n))[k4];   // bo: one row for every stream
-                wgt[t] = p.inj_prev[t][cs];
+        for (int t = 0; t < MT; ++t) {
+            if (t < p.T) {
+                rv[t] = reinterpret_cast<const float4*>(p.R[t] + cb)[k4];
+                if (p.apply) {
+                    bv[t] = reinterpret_cast<const float4*>(p.bo[t] + (cb - cs * p.n))[k4];   // bo: one row for every stream
+                    iv[t] = p.inj_prev[t][cs];
+                }
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < MT; ++t) {
+            sq[t] = 0.0f;
+            if (t < p.T) {
+                float4 v = rv[t];
+                if (p.apply) {
+                    const float w = 2.0f / (1.0f + expf(-iv[t] / (float) p.hc));
+                    v.x = fmaf(bv[t].x, w, v.x); v.y = fmaf(bv[t].y, w, v.y);
+                    v.z = fmaf(bv[t].z, w, v.z); v.w = fmaf(bv[t].w, w, v.w);
+                }
+                sq[t] = fmaf(v.x, v.x, sq[t]); sq[t] = fmaf(v.y, v.y, sq[t]);
+                sq[t] = fmaf(v.z, v.z, sq[t]); sq[t] = fmaf(v.w, v.w, sq[t]);
+                const int col = 4 * k4, ln = col >> 5, i = col & 31;
+                xs[t][i][ln] = v.x; xs[t][i + 1][ln] = v.y; xs[t][i + 2][ln] = v.z; xs[t][i + 3][ln] = v.w;
             }
         }
     }
-    float sq[MT];
 #pragma unroll
     for (int t = 0; t < MT; ++t) {
-        sq[t] = 0.0f;
         if (t < p.T) {
-            float4 v = rv[t];
-            if (p.apply) {
-                const float w = 2.0f / (1.0f + expf(-wgt[t] / (float) p.hc));
-                v.x = fmaf(bv[t].x, w, v.x); v.y = fmaf(bv[t].y, w, v.y);
-                v.z = fmaf(bv[t].z, w, v.z); v.w = fmaf(bv[t].w, w, v.w);
-            }
-            sq[t] = fmaf(v.x, v.x, sq[t]); sq[t] = fmaf(v.y, v.y, sq[t]);
-            sq[t] = fmaf(v.z, v.z, sq[t]); sq[t] = fmaf(v.w, v.w, sq[t]);
-            const int col = 4 * k4, ln = col >> 5, i = col & 31;
-            xs[t][i][ln] = v.x; xs[t][i + 1][ln] = v.y; xs[t][i + 2][ln] = v.z; xs[t][i + 3][ln] = v.w;
             for (int o = 16; o > 0; o >>= 1) sq[t] += __shfl_xor_sync(0xffffffffu, sq[t], o);
             if (lane == 0) red[warp][t] = sq[t];
         }
@@ -447,12 +458,13 @@ __global__ void __launch_bounds__(DS_THREADS) hc8_down_norm_kernel(Hc8Gr p, int 
             }
         }
     }
-    __threadfence();
-    __syncthreads();
-    if (threadIdx.x == 0) last = atomicAdd(&g_hc8_cnt[pool][rb], 1u) == (unsigned) S - 1;
-    __syncthreads();
-    if (!last) return;
-    __threadfence();
+}
+
+// row block rb's rows once every slice's partials are in: each stream's rs applied as the slices add up, in order
+__device__ __forceinline__ void down_norm_finish(const Hc8Gr& p, int pool, int rb, int S, DownSmem& sm) {
+    float (&rs_sm)[MT][MAX_HC] = sm.rs_sm;
+    const int nrows = p.lr + p.ninj;
+    const float* part = g_hc8_part[pool];
     const int spc = p.n / SW;   // slices per stream
     if (threadIdx.x < p.T * p.hc) {
         const int t = threadIdx.x / p.hc, c = threadIdx.x - t * p.hc;
@@ -475,15 +487,44 @@ __global__ void __launch_bounds__(DS_THREADS) hc8_down_norm_kernel(Hc8Gr p, int 
             p.inj_out[t][k - p.lr] = v;
         }
     }
+}
+
+__global__ void __launch_bounds__(DS_THREADS) hc8_down_norm_kernel(Hc8Gr p, int pool) {
+    __shared__ DownSmem sm;
+    __shared__ bool last;
+    const int rb = blockIdx.y, S = (int) gridDim.x;
+    down_norm_tile(p, pool, blockIdx.x, rb, sm);
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(&g_hc8_cnt[pool][rb], 1u) == (unsigned) S - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    down_norm_finish(p, pool, rb, S, sm);
     if (threadIdx.x == 0) g_hc8_cnt[pool][rb] = 0u;
 }
 
 constexpr int UP2_THREADS = 256;
 constexpr int UP2_LR = 256;
-__global__ void __launch_bounds__(UP2_THREADS) hc8_up2_kernel(Hc8Gr p) {
-    __shared__ float slo[MT][G8][9];   // [token][value in group][group]
+// the window's lo rows into shared memory: [token][value in group][group]; thread v takes lo[t][v] of every token
+__device__ __forceinline__ void up2_stage(const Hc8Gr& p, float (&slo)[MT][G8][9]) {
+    static_assert(UP2_THREADS == UP2_LR, "one lo value a thread");
+    const int v = threadIdx.x;
+    float lv[MT];
+#pragma unroll
+    for (int t = 0; t < MT; ++t)
+        if (t < p.T) lv[t] = p.lo[t][v];
+#pragma unroll
+    for (int t = 0; t < MT; ++t)
+        if (t < p.T) slo[t][v & 31][v >> 5] = lv[t];
+}
+
+// output columns blk * 8 + warp (a warp each) of the up projection, the lo rows staged; `staged` false: stage them
+// here between the weights' loads and the dot (the plain kernel), true: already in shared memory
+template <bool STAGED>
+__device__ __forceinline__ void up2_cols(const Hc8Gr& p, int blk, float (&slo)[MT][G8][9]) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int d = min((int) blockIdx.x * (UP2_THREADS / 32) + warp, p.n - 1);   // (a spare warp stages, then leaves)
+    const int d = min(blk * (UP2_THREADS / 32) + warp, p.n - 1);   // (a spare warp stages, then leaves)
     const int c = lane >> 3, j = lane & 7;
     const size_t row = (size_t) c * p.n + d;
     const int8_t* q = p.qu + row * UP2_LR + j * G8;
@@ -494,7 +535,7 @@ __global__ void __launch_bounds__(UP2_THREADS) hc8_up2_kernel(Hc8Gr p) {
     float xn[MT];
 #pragma unroll
     for (int t = 0; t < MT; ++t) xn[t] = 0.0f;
-    const bool real = (int) blockIdx.x * (UP2_THREADS / 32) + warp < p.n;
+    const bool real = blk * (UP2_THREADS / 32) + warp < p.n;
     if (j == 0 && real) {
         const float hcf = (float) p.hc;
 #pragma unroll
@@ -512,19 +553,11 @@ __global__ void __launch_bounds__(UP2_THREADS) hc8_up2_kernel(Hc8Gr p) {
             }
         }
     }
-    {   // thread v takes lo[t][v] of every token (UP2_THREADS == UP2_LR); the loads first
-        static_assert(UP2_THREADS == UP2_LR, "one lo value a thread");
-        const int v = threadIdx.x;
-        float lv[MT];
-#pragma unroll
-        for (int t = 0; t < MT; ++t)
-            if (t < p.T) lv[t] = p.lo[t][v];
-#pragma unroll
-        for (int t = 0; t < MT; ++t)
-            if (t < p.T) slo[t][v & 31][v >> 5] = lv[t];
+    if constexpr (!STAGED) {
+        up2_stage(p, slo);
+        __syncthreads();
     }
-    __syncthreads();
-    if ((int) blockIdx.x * (UP2_THREADS / 32) + warp >= p.n) return;
+    if (!real) return;
 #pragma unroll
     for (int t = 0; t < MT; ++t) {
         if (t < p.T) {
@@ -546,6 +579,11 @@ __global__ void __launch_bounds__(UP2_THREADS) hc8_up2_kernel(Hc8Gr p) {
             if (lane == 0) p.mixed[t][d] = m / (float) p.hc;
         }
     }
+}
+
+__global__ void __launch_bounds__(UP2_THREADS) hc8_up2_kernel(Hc8Gr p) {
+    __shared__ float slo[MT][G8][9];
+    up2_cols<false>(p, blockIdx.x, slo);
 }
 
 // The issuing stream's slot of the split read's partials and counters (-1: every slot taken, the three kernels run).
