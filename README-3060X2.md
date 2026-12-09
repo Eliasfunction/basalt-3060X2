@@ -265,3 +265,30 @@ sudo python3 tools/patch_ko_draft_vocab.py /mnt2/basalt/models/Qwen3.8-FN-NVFP4-
 | `REFUSAL` | `OFF` | `ON` 시 모델별 거부 방향 투영 Control Vector 자동 적용 (`Qwen3.8-FN`, `Qwen4-35B-A3B`) |
 | `REFUSAL_SCALE` | `1.0` | Control Vector 투영 강도 ($1.0$ = 100% 직교 제거) |
 | `REFUSAL_VECTOR` | *(자동)* | 커스텀 `.gguf` 벡터 파일명/경로 지정 시 기본 번들 파일 대신 사용 |
+
+---
+
+## 한방 설치 & 모델 패치 스크립트 (`setup.sh`)
+
+다른 서버에 `basalt-3060X2` 환경을 한 번에 구축하거나, 개별 패치(`mtp`, `draft_vocab`, `mlfix`, `refusal`)만 골라서 적용할 수 있습니다. 필요한 모델·어댑터·원본 텐서는 자동으로 다운로드되며, 이미 패치된 항목은 SHA-256으로 감지해 건너뜁니다(멱등성 보장).
+
+```bash
+git clone https://github.com/giocom/basalt-3060X2.git /mnt2/basalt
+cd /mnt2/basalt
+
+# 1) 전체 한방 설치 (Docker 빌드 + 모델 자동 다운로드 + MTP-v2 + 한글 draft_vocab + MLfix v3.1 + Refusal 확인 + .env 생성)
+./setup.sh           # 또는 ./setup.sh all
+
+# 2) 원하는 항목만 개별/조합 적용
+./setup.sh mtp                       # Qwen4 공식 신규 MTP-v2 (e45bb952) 패치
+./setup.sh draft_vocab               # 한글 토큰 n_base 승격 패치
+./setup.sh mlfix                     # MLfix v3.1 (lm_head LoRA 병합 — Q8_0 / head_i8 자동 판별)
+./setup.sh refusal                   # Control Vector 확인/다운로드 및 .env REFUSAL=ON 적용
+./setup.sh mtp draft_vocab mlfix     # 여러 항목 조합 실행
+
+# 3) 주요 옵션
+./setup.sh --check                                         # 수정 없이 패치 상태만 점검
+./setup.sh mlfix --model /mnt2/basalt/models/MY.basalt     # 특정 모델 파일만 지정
+./setup.sh all --nvfp4-format new                          # v0.7.1 신형 32GiB 팩으로 다운로드 (기본값 old = 43GiB ~90-100 t/s)
+./setup.sh all --models-dir /data/models --hf-token hf_xxx # 경로 및 HF 토큰 지정
+```
