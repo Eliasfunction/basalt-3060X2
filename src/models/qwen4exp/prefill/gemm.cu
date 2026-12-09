@@ -779,11 +779,13 @@ void Gemm::native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, u
                        int64_t ldy) {
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
+#if BASALT_CUDA_CC >= 90
     if (ggml_type == kQ8_0) {   // the int8 tensor cores (q8_multi), the BF16 rows written by the product itself
         const Q8Out o{W_blocks, N, Y, ldy};
         q8_multi(X, T, K, &o, 1, prefill::q8::Epilogue::StoreBF16);
         return;
     }
+#endif
     // the weight's rows dequantized once (in row slices when the scratch cannot hold them all), then every token of the
     // chunk against them, as many at a time as the FP32 buffer holds
     const int64_t rows = std::min<int64_t>(N, scratch_elems_ / K);
