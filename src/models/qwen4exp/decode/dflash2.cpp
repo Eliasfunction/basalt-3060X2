@@ -4,6 +4,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -13,10 +14,13 @@
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <climits>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -166,7 +170,7 @@ void* Dflash2Drafter::dev(size_t bytes, bool& ok) {
 uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, uint64_t section_bytes,
                                     uint64_t head_bytes, Dflash2Weights wf) {
     if (wf != Dflash2Weights::Bf16) {   // the rounded projections in place of their BF16
-        const wg::Format big = wg::Format::Nvfp4, small = wg::Format::Q8;
+        const wg::Format big = wf == Dflash2Weights::Q8 ? wg::Format::Q8 : wg::Format::Nvfp4, small = wg::Format::Q8;
         const int64_t N = g.n_embd, K = N * (int64_t) c.targets.size();
         uint64_t bf = (uint64_t) N * K * 2, rounded = mat_bytes(small, N, K);
         const std::vector<Shape> sh = layer_shapes(c, N);
@@ -185,7 +189,7 @@ uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry&
         const int64_t N = g.n_embd;
         size_t p0 = 0, t0 = 0, p1 = 0, t1 = 0;
         lane_workspace(c, N, wg::Format::Bf16, wg::Format::Bf16, p0, t0);
-        lane_workspace(c, N, wg::Format::Nvfp4, wg::Format::Q8, p1, t1);
+        lane_workspace(c, N, wf == Dflash2Weights::Q8 ? wg::Format::Q8 : wg::Format::Nvfp4, wg::Format::Q8, p1, t1);
         const uint64_t ws0 = (p0 + t0) * 4, ws1 = (p1 + t1) * 4;
         uint64_t staging = q8_bytes(N, N * (int64_t) c.targets.size());
         for (const Shape& sh : layer_shapes(c, N)) staging = std::max(staging, q8_bytes(sh.rows, sh.K));
@@ -213,8 +217,8 @@ bool Dflash2Drafter::load(const FileRange& section, const Json& meta, const Mode
     n_embd_ = g.n_embd;
     const int64_t N = n_embd_, AQ = (int64_t) c_.n_head * c_.head_dim, KV = (int64_t) c_.n_kv * c_.head_dim;
     const int NT = (int) c_.targets.size();
-    big_ = wf == Dflash2Weights::Nvfp4 ? wg::Format::Nvfp4 : wg::Format::Bf16;
-    small_ = wf == Dflash2Weights::Nvfp4 ? wg::Format::Q8 : wg::Format::Bf16;
+    big_ = wf == Dflash2Weights::Nvfp4 ? wg::Format::Nvfp4 : wf == Dflash2Weights::Q8 ? wg::Format::Q8 : wg::Format::Bf16;
+    small_ = wf == Dflash2Weights::Bf16 ? wg::Format::Bf16 : wg::Format::Q8;
     // BF16: the section's bytes, as they are, to the device; rounded: each tensor on its own
     std::vector<uint8_t> host((size_t) section.bytes);
     if (!read_range_at(section, 0, host.data(), section.bytes, err)) return false;
@@ -424,19 +428,89 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
     if (sel_rows_ != n_vocab) { err = "dflash2: the selector's vocabulary is not the target's"; return false; }
     head_ = head;
     n_vocab_ = n_vocab;
+    {   // BASALT_DRAFT_VOCAB=K: the drafts come from the head's first K rows only (the BPE's most frequent tokens)
+        const char* e = std::getenv("BASALT_DRAFT_VOCAB");
+        const long long k = e != nullptr ? std::atoll(e) : 0;
+        draft_rows_ = k > 0 && k < n_vocab ? k : n_vocab;
+    }
     bool ok = true;
     const int B = c_.block;
-    if (head->type() == kGgmlQ8_0 && kernels::q80_screen_supported((int) n_embd_)) {   // screened through a 2-bit copy
+    screen_head_ = head->type() == kGgmlQ8_0 ? head->weights() : nullptr;
+    if (head->type() == 14 && kernels::q80_screen_supported((int) n_embd_) && draft_rows_ == n_vocab) {
+        const char* e = std::getenv("BASALT_DRAFT_SCREEN");   // 1: a Q6_K head's drafts screened through a Q8_0 copy
+        if (e != nullptr && e[0] == '1' && !q8_copy_of_q6k(head, n_vocab, err)) return false;
+    }
+    if (screen_head_ != nullptr && kernels::q80_screen_supported((int) n_embd_)) {   // screened through a 2-bit copy
         screen_ = dev(kernels::q80_screen_bytes((int) n_embd_, n_vocab), ok);
         screen_scr_ = dev(kernels::q80_screen_topk_scratch_bytes(n_vocab, B), ok);
         if (!ok) { err = "dflash2: out of device memory for the head's 2-bit copy"; return false; }
-        kernels::q80_screen_pack(head->weights(), (int) n_embd_, n_vocab, screen_, nullptr);
+        kernels::q80_screen_pack(screen_head_, (int) n_embd_, n_vocab, screen_, nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: the head's 2-bit copy failed"; return false; }
         return true;
     }
     logits_ = (float*) dev((size_t) B * n_vocab * 4, ok);
     lp_scr_ = (float*) dev(kernels::row_logprobs_scratch_floats(B, (int) n_vocab) * 4, ok);
     if (!ok) { err = "dflash2: out of device memory for the head's rows"; return false; }
+    return true;
+}
+
+namespace {
+// fp32 to IEEE half bits, round to nearest even (normal and subnormal results; the scales here are finite)
+uint16_t f32_to_f16_bits(float v) {
+    uint32_t x;
+    std::memcpy(&x, &v, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    x &= 0x7fffffffu;
+    if (x >= 0x477ff000u) return (uint16_t) (sign | 0x7c00u);              // overflow to inf
+    if (x < 0x38800000u) {                                                  // subnormal or zero
+        if (x < 0x33000000u) return (uint16_t) sign;
+        const uint32_t m = (x & 0x7fffffu) | 0x800000u, sh = 126 - (x >> 23);
+        uint32_t r = m >> sh;   // in units of 2^-24
+        const uint32_t rem = m & ((1u << sh) - 1), half = 1u << (sh - 1);
+        if (rem > half || (rem == half && (r & 1u))) ++r;
+        return (uint16_t) (sign | r);
+    }
+    uint32_t r = ((x - 0x38000000u) >> 13);
+    const uint32_t rem = x & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (r & 1u))) ++r;
+    return (uint16_t) (sign | r);
+}
+}  // namespace
+
+// A Q8_0 copy (ggml's blocks: an fp16 scale amax / 127, 32 rounded codes) of a Q6_K head, for the drafts' screen
+// alone: rows dequantized to fp32 on the device in chunks and rounded on the host.
+bool Dflash2Drafter::q8_copy_of_q6k(const NativeHead* head, int64_t n_vocab, std::string& err) {
+    const int64_t N = n_embd_, nb = N / 32, chunk = 8192;
+    bool ok = true;
+    uint8_t* q8 = (uint8_t*) dev((size_t) n_vocab * nb * 34, ok);
+    float* f = nullptr;
+    if (!ok || cudaMalloc((void**) &f, (size_t) chunk * N * 4) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "dflash2: out of device memory for the head's Q8_0 copy";
+        return false;
+    }
+    std::vector<float> hf((size_t) chunk * N);
+    std::vector<uint8_t> hq((size_t) chunk * nb * 34);
+    for (int64_t r0 = 0; r0 < n_vocab && ok; r0 += chunk) {
+        const int64_t n = std::min(chunk, n_vocab - r0);
+        kernels::dequant_f32(14, head->weights(), r0, n, N, f, nullptr);
+        ok = cudaMemcpy(hf.data(), f, (size_t) n * N * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+        for (int64_t b = 0; ok && b < n * nb; ++b) {
+            const float* x = hf.data() + b * 32;
+            float amax = 0.0f;
+            for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(x[i]));
+            const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+            uint8_t* o = hq.data() + b * 34;
+            const uint16_t dh = f32_to_f16_bits(d);
+            std::memcpy(o, &dh, 2);
+            for (int i = 0; i < 32; ++i) o[2 + i] = (uint8_t) (int8_t) std::lrintf(x[i] * id);
+        }
+        ok = ok && cudaMemcpy(q8 + (size_t) r0 * nb * 34, hq.data(), (size_t) n * nb * 34, cudaMemcpyHostToDevice) == cudaSuccess;
+    }
+    cudaFree(f);
+    if (!ok) { err = "dflash2: the head's Q8_0 copy failed"; return false; }
+    screen_head_ = q8;
+    basalt::log::info("basalt generate", "dflash2: the drafts read a Q8_0 copy of the Q6_K head through a 2-bit screen");
     return true;
 }
 
@@ -655,11 +729,14 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     wg::norm_pack(x_ + N, norm_, c_.eps, N, D1, act_, xn_, s);
     kernels::native_quantize_q8_1(xn_, hq_, (int) N, D1, s);
     if (screen_ != nullptr) {
-        kernels::q80_screen_topk(screen_, head_->weights(), hq_, (int) N, n_vocab_, D1, c_.top_k, screen_scr_, lp_,
+        kernels::q80_screen_topk(screen_, screen_head_, hq_, (int) N, n_vocab_, D1, c_.top_k, screen_scr_, lp_,
                                  kernels::kLogprobStride, s);
     } else {
-        kernels::native_mmvq(head_->type(), head_->weights(), hq_, logits_, (int) N, (int) n_vocab_, D1, s);
-        kernels::row_logprobs(logits_, D1, (int) n_vocab_, picks_, c_.top_k, lp_, lp_scr_, s);
+        if (head_->type() == 14 && kernels::q6k_head_supported((int) N, D1))   // one resident wave, the same bits
+            kernels::q6k_head_mmvq(head_->weights(), hq_, logits_, (int) N, (int) draft_rows_, D1, s);
+        else
+            kernels::native_mmvq(head_->type(), head_->weights(), hq_, logits_, (int) N, (int) draft_rows_, D1, s);
+        kernels::row_logprobs(logits_, D1, (int) draft_rows_, picks_, c_.top_k, lp_, lp_scr_, s);
     }
     {
         const uint16_t* w[1] = {sel_h_};

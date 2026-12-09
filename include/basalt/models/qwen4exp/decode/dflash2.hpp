@@ -35,10 +35,10 @@ class NativeHead;
 /// at any window width at fixed tokens and placement.  The memory the rounding frees can move the expert tiers and
 /// conversation caches, and with them the output.  Nvfp4: q, k, v, o, gate, up and down in NVFP4 planes rounded from their
 /// Q8_0 (an fp16 scale per 32 values), fc and the convolutions in Q8 planes of that Q8_0.  The selector stays BF16.
-enum class Dflash2Weights { Bf16, Nvfp4 };
+enum class Dflash2Weights { Bf16, Nvfp4, Q8 };   // Q8: every projection as Q8_0 planes
 /// --dflash2-weights' value (bf16 or nvfp4).
 inline Dflash2Weights dflash2_weights_of(const std::string& v) {
-    return v == "nvfp4" ? Dflash2Weights::Nvfp4 : Dflash2Weights::Bf16;
+    return v == "nvfp4" ? Dflash2Weights::Nvfp4 : v == "q8" ? Dflash2Weights::Q8 : Dflash2Weights::Bf16;
 }
 
 struct Dflash2Config {
@@ -116,6 +116,7 @@ private:
 
     Dflash2Config c_;
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
+    int64_t draft_rows_ = 0;   // the head rows the drafts are drawn from (BASALT_DRAFT_VOCAB)
     std::vector<void*> allocs_;
     uint8_t* w_ = nullptr;   // BF16 weights: the section's bytes on the device
     bool loaded_ = false;
@@ -148,6 +149,8 @@ private:
     float* selh_ = nullptr;
     void* hq_ = nullptr;
     void *screen_ = nullptr, *screen_scr_ = nullptr;   // the head's 2-bit copy and its scratch (a Q8_0 head)
+    const void* screen_head_ = nullptr;   // the Q8_0 rows the screen rescores: the head, or a Q6_K head's Q8_0 copy
+    bool q8_copy_of_q6k(const NativeHead* head, int64_t n_vocab, std::string& err);
     int32_t *tok_ = nullptr, *pos3_ = nullptr, *picks_ = nullptr, *ids_ = nullptr;
     int64_t sel_rows_ = 0;
     float* conf_ = nullptr;
