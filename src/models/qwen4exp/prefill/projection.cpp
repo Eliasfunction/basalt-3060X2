@@ -59,6 +59,7 @@ bool dense_proj(Gemm& gm, bool native, const core::LayerView& v, const uint16_t*
         err = "prefill: " + v.name(outs.begin()->suffix) + ": a native product needs its FP16 rows";
         return false;
     }
+#if BASALT_CUDA_CC >= 90
     bool all_q8 = true;
     for (const DenseOut& p : outs) all_q8 = all_q8 && p.w->native_type == 8;
     if (all_q8) {   // X rounded once for every output
@@ -71,6 +72,7 @@ bool dense_proj(Gemm& gm, bool native, const core::LayerView& v, const uint16_t*
         gm.q8_multi(X, T, K, q, nq, qe);
         return true;
     }
+#endif
     for (const DenseOut& p : outs) {
         if (epi == prefill::i8::Epilogue::StoreBF16)
             gm.native_bf16(X, p.w->native_type, p.w->native_data, static_cast<uint16_t*>(p.Y), T, p.w->ne1, p.w->ne0, p.ldy);

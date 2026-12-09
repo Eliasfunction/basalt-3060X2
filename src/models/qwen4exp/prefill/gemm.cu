@@ -657,11 +657,13 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, float beta) {
     if (ldy <= 0) ldy = N;
+#if BASALT_CUDA_CC >= 90
     if (ggml_type == kQ8_0) {   // the int8 tensor cores (q8_multi)
         const Q8Out o{W_blocks, N, Y, ldy};
         q8_multi(X, T, K, &o, 1, beta != 0.0f ? prefill::q8::Epilogue::Add : prefill::q8::Epilogue::Store);
         return;
     }
+#endif
     if (N * K > scratch_elems_) {
         // Too large for the scratch at once: in row slices.
         const int64_t rows = scratch_elems_ / K;
