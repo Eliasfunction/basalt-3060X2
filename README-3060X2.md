@@ -292,3 +292,26 @@ cd /mnt2/basalt
 ./setup.sh all --nvfp4-format new                          # v0.7.1 신형 32GiB 팩으로 다운로드 (기본값 old = 43GiB ~90-100 t/s)
 ./setup.sh all --models-dir /data/models --hf-token hf_xxx # 경로 및 HF 토큰 지정
 ```
+
+---
+
+## RTX 3060 (`sm_86`) 업스트림 머지 체크리스트 (`!!!!!!` 방지)
+
+업스트림(`jesdga95/basalt`)은 Blackwell(`sm_120`)을 기준으로 개발되므로, 신규 버전 머지 시 커널 본문에만 `#if __CUDA_ARCH__ >= 900` (또는 `>= 1000`)을 넣고 호출부 가드를 생략한 TMA/INT8/FP8 커널이 추가될 수 있습니다. CUDA 13.x 드라이버에서는 `cuTensorMapEncodeTiled`가 CPU에서 통과한 뒤 `sm_86`에서 빈 커널(`ret;`)이 실행되어 출력이 전부 토큰 0(`!!!!!!`)으로 깨집니다.
+
+### 유지 중인 `sm_86` 호환 가드 목록
+| 파일 | 가드 내용 |
+| --- | --- |
+| `src/kernels/cuda/fp4_cvt.cuh` | `sm_86` 소프트웨어 E2M1/E4M3 변환 폴백 (`< sm_100` / `< sm_89`) |
+| `src/models/qwen4exp/kernels/dense_tc.cu` | `dense_tc_supported()`에 `BASALT_CUDA_CC < 90` → `false` |
+| `src/models/qwen4exp/kernels/hc_fused.cu` | `dev_info()`에 `major >= 9` (TMA) 조건 추가 |
+| `src/prefill/i8_gemm.cu` | `BASALT_CUDA_CC < 90`에서 `tokens > 8` 프리필 시 `__dp4a` `gemv_segmented` 8토큰 타일링 폴백 |
+| `src/models/qwen4exp/prefill/gemm.cu`, `projection.cpp` | `Q8_0 → prefill::q8` (TMA) 경로를 `#if BASALT_CUDA_CC >= 90`으로 가드 (`sm_86`은 기존 FP16 cuBLAS 유지) |
+| `src/models/qwen4exp/decode/verify/hc8.cpp`, `mtp/load.cpp`, `qfn_run.cpp`, `prompt_split.cpp` | `BASALT_CUDA_CC < 100`에서 v0.7.1 `hc_fp8`를 로드 시 8비트 `hc8_adopt`로 변환해 기존 `hc8_gr.cu` / `hc_bf16` 경로 사용 |
+
+### 새 업스트림 머지 후 필수 1줄 점검
+```bash
+# 신규 커밋에 sm_90+/sm_100+ 전용 커널이나 TMA가 추가됐는지 확인
+git diff HEAD~1..HEAD -- 'src/**/*.cu' 'src/**/*.cuh' | grep -E "__CUDA_ARCH__ >= (900|1000|1200)|cuTensorMapEncodeTiled"
+```
+위 검색에 새 커널이 잡히면 호출부에 `BASALT_CUDA_CC >= 90` (또는 `>= 100`) 폴백 가드를 추가한 뒤 반드시 실제 추론 테스트로 `!!!!!!` 여부를 확인하세요.
