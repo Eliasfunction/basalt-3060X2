@@ -437,8 +437,12 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
     const int B = c_.block;
     screen_head_ = head->type() == kGgmlQ8_0 ? head->weights() : nullptr;
     if (head->type() == 14 && kernels::q80_screen_supported((int) n_embd_) && draft_rows_ == n_vocab) {
-        const char* e = std::getenv("BASALT_DRAFT_SCREEN");   // 1: a Q6_K head's drafts screened through a Q8_0 copy
-        if (e != nullptr && e[0] == '1' && !q8_copy_of_q6k(head, n_vocab, err)) return false;
+        const char* e = std::getenv("BASALT_DRAFT_SCREEN");   // a Q6_K head's drafts screened through a Q8_0 copy (0: off)
+        if (!(e != nullptr && e[0] == '0') && !q8_copy_of_q6k(head, n_vocab, err)) {   // no room: the exact head
+            basalt::log::warn("basalt generate", "%s; the drafts read the Q6_K head", err.c_str());
+            err.clear();
+            screen_head_ = nullptr;
+        }
     }
     if (screen_head_ != nullptr && kernels::q80_screen_supported((int) n_embd_)) {   // screened through a 2-bit copy
         screen_ = dev(kernels::q80_screen_bytes((int) n_embd_, n_vocab), ok);
