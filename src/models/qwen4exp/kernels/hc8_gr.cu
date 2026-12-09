@@ -244,6 +244,19 @@ __global__ void __launch_bounds__(UP_THREADS) hc8_up_kernel(Hc8Gr p) { hc8_up(p,
 
 bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t hc, void* stream) {
     if (!hc8_enabled() || n_tok < 1 || a == nullptr) return false;
+    // fused_gr_read_multi hands this read windows up to kHc8MaxT tokens ("its own tiles"), while one launch holds MT:
+    // a wider window runs in MT-token tiles. A token's values do not depend on its tile, and every tile reads the
+    // same matrices, so the first tile decides for all of them. (Several slots at once made 12-row windows, which
+    // stopped the engine with "unsupported geometry".)
+    if (n_tok > MT) {
+        for (int t0 = 0; t0 < n_tok; t0 += MT) {
+            if (hc8_gr_read_multi(a + t0, n_tok - t0 < MT ? n_tok - t0 : MT, n_embd, hc, stream)) continue;
+            if (t0 == 0) return false;
+            basalt::log::error("basalt", "hc8_gr_read: tile at token %d refused after the first was taken", t0);
+            std::exit(1);
+        }
+        return true;
+    }
     Hc8View vd, vu, vi;
     if (!hc8_view(a[0].w_down, vd)) return false;
     const bool inj = a[0].w_inject != nullptr;
