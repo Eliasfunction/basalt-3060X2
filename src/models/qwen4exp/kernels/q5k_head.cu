@@ -377,6 +377,7 @@ void launch_bpr(const void* w, const void* x, float* y, int n_in, int n_out, cud
 template <int NC>
 void launch_nc(const void* w, const void* x, float* y, int n_in, int n_out, cudaStream_t s) {
     if (n_in == 2560) launch_bpr<NC, 10>(w, x, y, n_in, n_out, s);
+    else if (n_in == 2048) launch_bpr<NC, 8>(w, x, y, n_in, n_out, s);   // Qwen4-35B-A3B's rows, unrolled
     else launch_bpr<NC, 0>(w, x, y, n_in, n_out, s);
 }
 
