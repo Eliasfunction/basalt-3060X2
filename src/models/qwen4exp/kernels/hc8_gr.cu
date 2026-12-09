@@ -49,6 +49,7 @@ struct Hc8Gr {
     int sd_row, su_row, si_row;
     int T, n, hc, lr, ninj;
     bool apply;
+    bool up_apply;   // the up kernel forms R' (and writes R_out): the down kernel left R as it was
     float eps;
 };
 
@@ -344,18 +345,145 @@ __global__ void __launch_bounds__(DS_THREADS) hc8_down_split_kernel(Hc8Gr p, int
     if (threadIdx.x == 0) g_hc8_cnt[pool][rb] = 0u;
 }
 
+// The split read's down kernel with the norm folded in (a slice inside one stream: n_embd % SW == 0).  Every block
+// forms R' for its slice on the fly (block row 0 also writes R_out) and its slice's sum of squares; a slice's partial
+// row sums leave rs out, and the row block's last block applies each stream's rs as it adds the slices (block row 0
+// also writes rs).  The same arithmetic for every block of a slice, so the row blocks agree on rs.
+__device__ float g_hc8_ss[kPool][kMaxRB][kMaxSlices][MT];
+
+__global__ void __launch_bounds__(DS_THREADS) hc8_down_norm_kernel(Hc8Gr p, int pool) {
+    __shared__ float xs[MT][G8][33];
+    __shared__ float red[DS_THREADS / 32][MT];
+    __shared__ float rs_sm[MT][MAX_HC];
+    __shared__ bool last;
+    const int s = blockIdx.x, rb = blockIdx.y, S = (int) gridDim.x;
+    const int nrows = p.lr + p.ninj, cb = s * SW, D = p.n * p.hc, cs = cb / p.n;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int col0 = cb + lane * G8, g = col0 / G8;
+    float* part = g_hc8_part[pool];
+    // the weights first: their loads overlap the rows' staging
+    float wq[DS_RPW][G8], sc[DS_RPW];
+    int krow[DS_RPW];
+    {
+        float wn[G8];
+        const float4* w4 = reinterpret_cast<const float4*>(p.w_norm + col0);
+#pragma unroll
+        for (int j = 0; j < G8 / 4; ++j) {
+            const float4 v = w4[j];
+            wn[4 * j] = v.x; wn[4 * j + 1] = v.y; wn[4 * j + 2] = v.z; wn[4 * j + 3] = v.w;
+        }
+#pragma unroll
+        for (int r = 0; r < DS_RPW; ++r) {
+            krow[r] = rb * RB + warp * DS_RPW + r;
+            const int k = min(krow[r], nrows - 1);
+            const int8_t* q = k < p.lr ? p.qd + (size_t) k * D : p.qi + (size_t) (k - p.lr) * D;
+            const uint16_t* sr = k < p.lr ? p.sd + (size_t) k * p.sd_row : p.si + (size_t) (k - p.lr) * p.si_row;
+            const uint4 a = reinterpret_cast<const uint4*>(q + col0)[0];
+            const uint4 b = reinterpret_cast<const uint4*>(q + col0)[1];
+            const uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+#pragma unroll
+            for (int i = 0; i < G8; ++i) wq[r][i] = s8(w[i >> 2], i & 3) * wn[i];
+            sc[r] = f16f(sr[g]);
+        }
+    }
+    // R' = R + bo * 2 sigmoid(inj_prev / hc) for the slice, staged; its squares summed per token
+    // thread k4 takes the slice's float4 k4 of every token (DS_THREADS == SW / 4); every token's loads first
+    static_assert(DS_THREADS == SW / 4, "one float4 of the slice a thread");
+    const int k4 = threadIdx.x;
+    float4 rv[MT], bv[MT];
+    float wgt[MT];
+#pragma unroll
+    for (int t = 0; t < MT; ++t) {
+        if (t < p.T) {
+            rv[t] = reinterpret_cast<const float4*>(p.R[t] + cb)[k4];
+            if (p.apply) {
+                bv[t] = reinterpret_cast<const float4*>(p.bo[t] + (cb - cs * p.n))[k4];   // bo: one row for every stream
+                wgt[t] = p.inj_prev[t][cs];
+            }
+        }
+    }
+    float sq[MT];
+#pragma unroll
+    for (int t = 0; t < MT; ++t) {
+        sq[t] = 0.0f;
+        if (t < p.T) {
+            float4 v = rv[t];
+            if (p.apply) {
+                const float w = 2.0f / (1.0f + expf(-wgt[t] / (float) p.hc));
+                v.x = fmaf(bv[t].x, w, v.x); v.y = fmaf(bv[t].y, w, v.y);
+                v.z = fmaf(bv[t].z, w, v.z); v.w = fmaf(bv[t].w, w, v.w);
+            }
+            sq[t] = fmaf(v.x, v.x, sq[t]); sq[t] = fmaf(v.y, v.y, sq[t]);
+            sq[t] = fmaf(v.z, v.z, sq[t]); sq[t] = fmaf(v.w, v.w, sq[t]);
+            const int col = 4 * k4, ln = col >> 5, i = col & 31;
+            xs[t][i][ln] = v.x; xs[t][i + 1][ln] = v.y; xs[t][i + 2][ln] = v.z; xs[t][i + 3][ln] = v.w;
+            for (int o = 16; o > 0; o >>= 1) sq[t] += __shfl_xor_sync(0xffffffffu, sq[t], o);
+            if (lane == 0) red[warp][t] = sq[t];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < p.T) {
+        float v = 0.0f;
+        for (int w = 0; w < DS_THREADS / 32; ++w) v += red[w][threadIdx.x];
+        g_hc8_ss[pool][rb][s][threadIdx.x] = v;
+    }
+#pragma unroll
+    for (int t = 0; t < MT; ++t) {
+        if (t < p.T) {
+            float d[DS_RPW];
+#pragma unroll
+            for (int r = 0; r < DS_RPW; ++r) d[r] = 0.0f;
+#pragma unroll
+            for (int i = 0; i < G8; ++i) {
+                const float x = xs[t][i][lane];
+#pragma unroll
+                for (int r = 0; r < DS_RPW; ++r) d[r] = fmaf(wq[r][i], x, d[r]);
+            }
+#pragma unroll
+            for (int r = 0; r < DS_RPW; ++r) {
+                float v = sc[r] * d[r];
+                for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                if (lane == 0 && krow[r] < nrows) part[((size_t) s * nrows + krow[r]) * MT + t] = v;
+            }
+        }
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(&g_hc8_cnt[pool][rb], 1u) == (unsigned) S - 1;
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    const int spc = p.n / SW;   // slices per stream
+    if (threadIdx.x < p.T * p.hc) {
+        const int t = threadIdx.x / p.hc, c = threadIdx.x - t * p.hc;
+        float ss = 0.0f;
+        for (int k = 0; k < spc; ++k) ss += __ldcg(&g_hc8_ss[pool][rb][c * spc + k][t]);
+        const float rs = rsqrtf(ss / (float) p.n + p.eps);
+        rs_sm[t][c] = rs;
+        if (rb == 0) p.rs[t][c] = rs;
+    }
+    __syncthreads();
+    for (int e = threadIdx.x; e < RB * p.T; e += blockDim.x) {
+        const int r = e / p.T, t = e - r * p.T, k = rb * RB + r;
+        if (k >= nrows) continue;
+        float v = 0.0f;
+        for (int s2 = 0; s2 < S; ++s2) v = fmaf(rs_sm[t][s2 / spc], __ldcg(part + ((size_t) s2 * nrows + k) * MT + t), v);
+        if (k < p.lr) {
+            const float x = v / (float) p.hc;
+            p.lo[t][k] = x / (1.0f + expf(-x));
+        } else {
+            p.inj_out[t][k - p.lr] = v;
+        }
+    }
+    if (threadIdx.x == 0) g_hc8_cnt[pool][rb] = 0u;
+}
+
 constexpr int UP2_THREADS = 256;
 constexpr int UP2_LR = 256;
 __global__ void __launch_bounds__(UP2_THREADS) hc8_up2_kernel(Hc8Gr p) {
     __shared__ float slo[MT][G8][9];   // [token][value in group][group]
-    for (int e = threadIdx.x; e < p.T * UP2_LR; e += blockDim.x) {
-        const int t = e / UP2_LR, v = e - t * UP2_LR;
-        slo[t][v & 31][v >> 5] = p.lo[t][v];
-    }
-    __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int d = blockIdx.x * (UP2_THREADS / 32) + warp;
-    if (d >= p.n) return;
+    const int d = min((int) blockIdx.x * (UP2_THREADS / 32) + warp, p.n - 1);   // (a spare warp stages, then leaves)
     const int c = lane >> 3, j = lane & 7;
     const size_t row = (size_t) c * p.n + d;
     const int8_t* q = p.qu + row * UP2_LR + j * G8;
@@ -366,11 +494,37 @@ __global__ void __launch_bounds__(UP2_THREADS) hc8_up2_kernel(Hc8Gr p) {
     float xn[MT];
 #pragma unroll
     for (int t = 0; t < MT; ++t) xn[t] = 0.0f;
-    if (j == 0) {
+    const bool real = (int) blockIdx.x * (UP2_THREADS / 32) + warp < p.n;
+    if (j == 0 && real) {
+        const float hcf = (float) p.hc;
+#pragma unroll
+        for (int t = 0; t < MT; ++t) {
+            if (t < p.T) {
+                float v;
+                if (p.up_apply) {   // R' formed here as the down kernel formed it; this thread alone reads and writes it
+                    const float wgt = 2.0f / (1.0f + expf(-p.inj_prev[t][c] / hcf));
+                    v = fmaf(p.bo[t][d], wgt, p.R[t][row]);
+                    p.R_out[t][row] = v;
+                } else {
+                    v = src_of(p, t)[row];
+                }
+                xn[t] = v * p.w_norm[row] * p.rs[t][c];
+            }
+        }
+    }
+    {   // thread v takes lo[t][v] of every token (UP2_THREADS == UP2_LR); the loads first
+        static_assert(UP2_THREADS == UP2_LR, "one lo value a thread");
+        const int v = threadIdx.x;
+        float lv[MT];
 #pragma unroll
         for (int t = 0; t < MT; ++t)
-            if (t < p.T) xn[t] = src_of(p, t)[row] * p.w_norm[row] * p.rs[t][c];
+            if (t < p.T) lv[t] = p.lo[t][v];
+#pragma unroll
+        for (int t = 0; t < MT; ++t)
+            if (t < p.T) slo[t][v & 31][v >> 5] = lv[t];
     }
+    __syncthreads();
+    if ((int) blockIdx.x * (UP2_THREADS / 32) + warp >= p.n) return;
 #pragma unroll
     for (int t = 0; t < MT; ++t) {
         if (t < p.T) {
@@ -407,12 +561,13 @@ int split_slot(void* stream) {
     slots.emplace(stream, k);
     return k;
 }
-bool split_on() {
-    static const bool on = [] {
+// BASALT_HC8_SPLIT: 0 the three kernels, 1 the split read beside the norm kernel, 2 (default) the norm folded in
+int split_mode() {
+    static const int m = [] {
         const char* e = std::getenv("BASALT_HC8_SPLIT");
-        return !(e != nullptr && e[0] == '0');
+        return e != nullptr && (e[0] == '0' || e[0] == '1') ? e[0] - '0' : 2;
     }();
-    return on;
+    return m;
 }
 
 }  // namespace
@@ -469,14 +624,22 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
     p.T = n_tok; p.n = (int) n_embd; p.hc = (int) hc; p.lr = vd.rows; p.ninj = inj ? (int) hc : 0;
     p.apply = a[0].apply; p.eps = a[0].eps;
     cudaStream_t st = (cudaStream_t) stream;
-    hc8_norm_kernel<<<dim3((unsigned) hc, (unsigned) n_tok), 256, 0, st>>>(p);
     const int nrows = p.lr + p.ninj;
-    const int pool = split_on() && D % SW == 0 && D / SW <= kMaxSlices && nrows <= kMaxRows ? split_slot(stream) : -1;
-    if (pool >= 0)
-        hc8_down_split_kernel<<<dim3((unsigned) (D / SW), (unsigned) ((nrows + RB - 1) / RB)), DS_THREADS, 0, st>>>(p, pool);
-    else
-        hc8_down_kernel<<<(unsigned) ((nrows + DOWN_ROWS - 1) / DOWN_ROWS), DOWN_THREADS, 0, st>>>(p);
-    if (pool >= 0 && p.lr == UP2_LR && p.hc == 4)
+    const int mode = split_mode();
+    const int pool = mode > 0 && D % SW == 0 && D / SW <= kMaxSlices && nrows <= kMaxRows ? split_slot(stream) : -1;
+    const dim3 dgrid((unsigned) (D / SW), (unsigned) ((nrows + RB - 1) / RB));
+    const bool up2 = pool >= 0 && p.lr == UP2_LR && p.hc == 4;
+    if (up2 && mode == 2 && n_embd % SW == 0) {
+        p.up_apply = p.apply;
+        hc8_down_norm_kernel<<<dgrid, DS_THREADS, 0, st>>>(p, pool);
+    } else {
+        hc8_norm_kernel<<<dim3((unsigned) hc, (unsigned) n_tok), 256, 0, st>>>(p);
+        if (pool >= 0)
+            hc8_down_split_kernel<<<dgrid, DS_THREADS, 0, st>>>(p, pool);
+        else
+            hc8_down_kernel<<<(unsigned) ((nrows + DOWN_ROWS - 1) / DOWN_ROWS), DOWN_THREADS, 0, st>>>(p);
+    }
+    if (up2)
         hc8_up2_kernel<<<(unsigned) ((n_embd + UP2_THREADS / 32 - 1) / (UP2_THREADS / 32)), UP2_THREADS, 0, st>>>(p);
     else
         hc8_up_kernel<<<(unsigned) ((n_embd + UP_THREADS / 32 - 1) / (UP_THREADS / 32)), UP_THREADS, 0, st>>>(p);
