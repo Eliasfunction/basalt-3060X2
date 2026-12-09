@@ -122,7 +122,7 @@ services:
         else:
             eng.pop("kv-resident", None)
 
-        if drafter in ("mtp", "dflash2"):
+        if drafter in ("mtp", "dflash2", "dmtp"):
             eng["drafter"] = drafter
         else:
             eng.pop("drafter", None)
