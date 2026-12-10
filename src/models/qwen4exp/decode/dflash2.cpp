@@ -435,18 +435,7 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
     draft_rows_ = n_vocab;
     bool ok = true;
     const int B = c_.block;
-    // a screen vocabulary: ascending ids below the vocabulary, and only through a Q6_K head's Q8_0 copy
-    if (!sv_.empty()) {
-        bool good = head->type() == 14 && kernels::q80_screen_supported((int) n_embd_);
-        for (size_t i = 0; good && i < sv_.size(); ++i)
-            good = sv_[i] >= 0 && sv_[i] < n_vocab && (i == 0 || sv_[i] > sv_[i - 1]);
-        if (!good) {
-            basalt::log::warn("basalt generate", "dflash2: the screen vocabulary is not ascending ids of a Q6_K head's vocabulary; the whole vocabulary is screened");
-            sv_.clear();
-        }
-    }
-    screen_rows_ = sv_.empty() ? n_vocab : (int64_t) sv_.size();
-    screen_head_ = head->type() == kGgmlQ8_0 && sv_.empty() ? head->weights() : nullptr;
+    screen_head_ = head->type() == kGgmlQ8_0 ? head->weights() : nullptr;
     if (head->type() == 14 && kernels::q80_screen_supported((int) n_embd_)) {
         // a Q6_K head's drafts screened through a Q8_0 copy
         if (!q8_copy_of_q6k(head, n_vocab, err)) {   // no room: the exact head
@@ -456,18 +445,10 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
         }
     }
     if (screen_head_ != nullptr && kernels::q80_screen_supported((int) n_embd_)) {   // screened through a 2-bit copy
-        screen_ = dev(kernels::q80_screen_bytes((int) n_embd_, screen_rows_), ok);
+        screen_ = dev(kernels::q80_screen_bytes((int) n_embd_, n_vocab), ok);
         screen_scr_ = dev(kernels::q80_screen_topk_scratch_bytes(n_vocab, multi_ * B), ok);
         if (!ok) { err = "dflash2: out of device memory for the head's 2-bit copy"; return false; }
-        kernels::q80_screen_pack(screen_head_, (int) n_embd_, screen_rows_, screen_, nullptr);
-        if (!sv_.empty()) {   // the screen's rows back to token ids
-            sv_dev_ = (int32_t*) dev(sv_.size() * 4, ok);
-            if (!ok || cudaMemcpy(sv_dev_, sv_.data(), sv_.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
-                err = "dflash2: out of device memory for the screen vocabulary";
-                return false;
-            }
-            basalt::log::info("basalt generate", "dflash2: the screen reads %lld of %lld tokens", (long long) screen_rows_, (long long) n_vocab);
-        }
+        kernels::q80_screen_pack(screen_head_, (int) n_embd_, n_vocab, screen_, nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: the head's 2-bit copy failed"; return false; }
         return true;
     }
@@ -501,12 +482,11 @@ uint16_t f32_to_f16_bits(float v) {
 }  // namespace
 
 // A Q8_0 copy (ggml's blocks: an fp16 scale amax / 127, 32 rounded codes) of a Q6_K head, for the drafts' screen
-// alone: rows dequantized to fp32 on the device in chunks and rounded on the host.  With a screen vocabulary (sv_) only
-// its rows, in its order.
+// alone: rows dequantized to fp32 on the device in chunks and rounded on the host.
 bool Dflash2Drafter::q8_copy_of_q6k(const NativeHead* head, int64_t n_vocab, std::string& err) {
     const int64_t N = n_embd_, nb = N / 32, chunk = 8192;
     bool ok = true;
-    uint8_t* q8 = (uint8_t*) dev((size_t) screen_rows_ * nb * 34, ok);
+    uint8_t* q8 = (uint8_t*) dev((size_t) n_vocab * nb * 34, ok);
     float* f = nullptr;
     if (!ok || cudaMalloc((void**) &f, (size_t) chunk * N * 4) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -515,38 +495,21 @@ bool Dflash2Drafter::q8_copy_of_q6k(const NativeHead* head, int64_t n_vocab, std
     }
     std::vector<float> hf((size_t) chunk * N);
     std::vector<uint8_t> hq((size_t) chunk * nb * 34);
-    const auto row_q8 = [&](const float* xr, uint8_t* orow) {
-        for (int64_t b = 0; b < nb; ++b) {
-            const float* x = xr + b * 32;
+    for (int64_t r0 = 0; r0 < n_vocab && ok; r0 += chunk) {
+        const int64_t n = std::min(chunk, n_vocab - r0);
+        kernels::dequant_f32(14, head->weights(), r0, n, N, f, nullptr);
+        ok = cudaMemcpy(hf.data(), f, (size_t) n * N * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+        for (int64_t b = 0; ok && b < n * nb; ++b) {
+            const float* x = hf.data() + b * 32;
             float amax = 0.0f;
             for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(x[i]));
             const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
-            uint8_t* o = orow + b * 34;
+            uint8_t* o = hq.data() + b * 34;
             const uint16_t dh = f32_to_f16_bits(d);
             std::memcpy(o, &dh, 2);
             for (int i = 0; i < 32; ++i) o[2 + i] = (uint8_t) (int8_t) std::lrintf(x[i] * id);
         }
-    };
-    size_t si = 0;          // the next screen-vocabulary id
-    int64_t out_row = 0;    // the copy's rows written
-    for (int64_t r0 = 0; r0 < n_vocab && ok && out_row < screen_rows_; r0 += chunk) {
-        const int64_t n = std::min(chunk, n_vocab - r0);
-        int64_t k = 0;      // this chunk's rows that go in
-        if (sv_.empty()) {
-            k = n;
-        } else {
-            while (si + (size_t) k < sv_.size() && sv_[si + (size_t) k] < r0 + n) ++k;
-            if (k == 0) continue;
-        }
-        kernels::dequant_f32(14, head->weights(), r0, n, N, f, nullptr);
-        ok = cudaMemcpy(hf.data(), f, (size_t) n * N * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
-        for (int64_t j = 0; ok && j < k; ++j) {
-            const int64_t r = sv_.empty() ? j : (int64_t) sv_[si + (size_t) j] - r0;
-            row_q8(hf.data() + r * N, hq.data() + j * nb * 34);
-        }
-        ok = ok && cudaMemcpy(q8 + (size_t) out_row * nb * 34, hq.data(), (size_t) k * nb * 34, cudaMemcpyHostToDevice) == cudaSuccess;
-        out_row += k;
-        si += sv_.empty() ? 0 : (size_t) k;
+        ok = ok && cudaMemcpy(q8 + (size_t) r0 * nb * 34, hq.data(), (size_t) n * nb * 34, cudaMemcpyHostToDevice) == cudaSuccess;
     }
     cudaFree(f);
     if (!ok) { err = "dflash2: the head's Q8_0 copy failed"; return false; }
@@ -797,9 +760,8 @@ bool Dflash2Drafter::draft_multi(const int* sess, const int32_t* anchor, const i
     wg::norm_pack(xr, norm_, c_.eps, N, MD, act_, xn_, s);
     kernels::native_quantize_q8_1(xn_, hq_, (int) N, MD, s);
     if (screen_ != nullptr) {
-        kernels::q80_screen_topk(screen_, screen_head_, hq_, (int) N, screen_rows_, MD, c_.top_k, screen_scr_, lp_,
+        kernels::q80_screen_topk(screen_, screen_head_, hq_, (int) N, n_vocab_, MD, c_.top_k, screen_scr_, lp_,
                                  kernels::kLogprobStride, s);
-        if (sv_dev_ != nullptr) kernels::q80_screen_remap_ids(lp_, MD, c_.top_k, kernels::kLogprobStride, sv_dev_, s);
     } else {   // one block (draft_slots)
         if (head_->type() == 14 && kernels::q6k_head_supported((int) N, D1))   // one resident wave, the same bits
             kernels::q6k_head_mmvq(head_->weights(), hq_, logits_, (int) N, (int) draft_rows_, D1, s);

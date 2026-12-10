@@ -5,9 +5,6 @@
 #include "../cli/kv_batch.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/elastic_kv.hpp"
-#include <fstream>
-#include <utility>
-#include <vector>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -166,24 +163,6 @@ int QfnEngine::init_verify() {
     for (const auto& xpe : xpeers)
         if (xpe->valid()) ver.add_peer(xpe.get());
     ver.set_cpu_warm(drive.d.pool, drive.d.src);
-    if (df_on && !o.df_vocab.empty()) {   // --df-vocab: the drafts' screen over these token ids (int32, ascending)
-        std::ifstream in(o.df_vocab, std::ios::binary);
-        std::vector<int32_t> ids;
-        if (in) {
-            in.seekg(0, std::ios::end);
-            const std::streamoff bytes = in.tellg();
-            in.seekg(0);
-            if (bytes > 0 && bytes % 4 == 0) {
-                ids.resize((size_t) bytes / 4);
-                in.read(reinterpret_cast<char*>(ids.data()), bytes);
-            }
-        }
-        if (ids.empty() || !in) {
-            basalt::log::error("basalt serve", "--df-vocab %s: not a file of int32 token ids", o.df_vocab.c_str());
-            return 1;
-        }
-        dflash2.set_screen_vocab(std::move(ids));
-    }
     if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2}), err) ||
         (mtp_on && !mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err)) ||
         (df_on && !dflash2.bind(&native_head, n_vocab, err))) {

@@ -492,23 +492,3 @@ void q80_screen_topk(const void* screen, const void* head_q8_0, const void* x_q8
 }
 
 }  // namespace basalt::kernels
-
-namespace basalt::kernels {
-namespace {
-__global__ void q80_screen_remap_kernel(float* __restrict__ rows, int n_rows, int k, int stride,
-                                        const int32_t* __restrict__ map) {
-    const int r = blockIdx.x, j = threadIdx.x;
-    if (r >= n_rows || j >= k) return;
-    float* f = rows + (size_t) r * stride + 2 + 2 * j;
-    const int32_t id = __float_as_int(*f);
-    if (id >= 0) *f = __int_as_float(map[id]);
-}
-}  // namespace
-
-void q80_screen_remap_ids(float* rows, int n_rows, int k, int stride, const int32_t* map, void* stream) {
-    if (n_rows <= 0 || k <= 0) return;
-    q80_screen_remap_kernel<<<(unsigned) n_rows, 128, 0, (cudaStream_t) stream>>>(rows, n_rows, k, stride, map);
-    check("q80_screen_remap_ids");
-}
-
-}  // namespace basalt::kernels
