@@ -5,8 +5,6 @@
 // 3cf03257f219afbe7334045ff7c6a06ac68c627d; MIT, Copyright (c) 2023-2026 The ggml authors, see
 // THIRD_PARTY_LICENSES).  The block structs and codebook grids are basalt/ggml/ggml_common.h.
 #include "basalt/kernels/iq_kernels.hpp"
-#include "basalt/kernels/exl3_kernels.hpp"
-#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/mxfp4_scale.hpp"
@@ -3534,8 +3532,7 @@ size_t native_expert_act_bytes(const cpu::NativeFmt& f) {
 }
 
 void native_expert_act_rows(const cpu::NativeFmt& f, const float* x, int64_t rows, void* y, void* stream) {
-    if (f.gu_act == cpu::kNativeActF32) exl3_copy_rows(x, (float*) y, rows * f.n_embd, stream);
-    else quantize_q8_1_rows(x, rows, f.n_embd, y, stream);
+    quantize_q8_1_rows(x, rows, f.n_embd, y, stream);
 }
 
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type) noexcept {
@@ -3553,11 +3550,6 @@ bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_
 
 NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, float swiglu_limit,
                                         int up_type) {
-    if (cpu::exl3_supported(gu_type)) {   // exl3_expert_supported, not native_expert_supported, covers these types
-        NativeExpertLayout L = exl3_expert_layout(gu_type, d_type, n_embd, n_ff);
-        L.swiglu_limit = swiglu_limit;   // the grouped launcher refuses a limit
-        return L;
-    }
     NativeExpertLayout L;
     L.swiglu_limit = swiglu_limit;
     L.gu_type = gu_type;
@@ -3593,7 +3585,6 @@ size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {
 }
 
 size_t native_expert_scratch_bytes(const NativeExpertLayout& L, int64_t cap) {
-    if (cpu::exl3_supported(L.gu_type)) return exl3_expert_scratch_bytes(cap, L.n_embd, L.n_ff);
     return native_expert_scratch_bytes(cap, L.n_ff);
 }
 
@@ -3692,10 +3683,6 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
                   int64_t grid_groups, [[maybe_unused]] float limit) {
     constexpr bool CLAMP = ACT == Act::Clamp;
     if (cap_groups <= 0 || cap_entries <= 0) return;
-    if (cpu::exl3_supported(L.gu_type)) {   // the EXL3 types have their own kernels and no clamp or softcap
-        basalt::log::error("basalt", "native_expert_grouped: EXL3 type %d has no clamped or softcap variant", L.gu_type);
-        std::exit(1);
-    }
     if (L.n_ff % 32 != 0) { basalt::log::error("basalt", "native_expert_grouped: n_ff %lld", (long long) L.n_ff); std::exit(1); }
     cudaStream_t s = (cudaStream_t) stream;
     const size_t f = (size_t) cap_entries * (size_t) L.n_ff * sizeof(float), fa = (f + 255) & ~(size_t) 255;
@@ -3800,15 +3787,6 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups) {
-    if (cpu::exl3_supported(L.gu_type)) {   // x_q8_1 holds the tokens' float rows (native_expert_act_rows)
-        if (L.gelu || L.gate_softcap > 0.0f || L.up_softcap > 0.0f || L.swiglu_limit > 0.0f) {
-            basalt::log::error("basalt", "native_expert_grouped: EXL3 type %d has no GELU gate, clamp or softcap", L.gu_type);
-            std::exit(1);
-        }
-        exl3_expert_grouped(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
-                            (const float*) x_q8_1, scratch, out, stream, grid_groups);
-        return;
-    }
     if (L.gelu)
         grouped_impl<Act::Gelu>(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_1,
                                 scratch, out, stream, grid_groups, 0.0f);

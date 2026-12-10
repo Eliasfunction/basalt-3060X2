@@ -108,7 +108,7 @@ inline const char* ggml_type_name(uint32_t t) {
         return "NVFP4_PLANES";
     case 46:
         return "MXFP8";
-    // EXL3 mul1 experts (kernels/cpu/exl3_cpu.hpp): 160 + 2 K
+    // EXL3 mul1 experts: 160 + 2 K (names only; this fork has no EXL3 kernels)
     case 162:
         return "EXL3_1";
     case 163:
