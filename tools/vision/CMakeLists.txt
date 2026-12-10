@@ -29,7 +29,6 @@ add_library(vision_core STATIC
   ${VISION_ROOT}/src/vision/preprocess.cpp
   ${VISION_ROOT}/src/vision/ffmpeg_api.cpp
   ${VISION_ROOT}/src/vision/video.cpp
-  ${VISION_ROOT}/src/vision/mrope_positions.cpp
   ${VISION_ROOT}/src/vision/mmproj.cpp
   ${VISION_ROOT}/src/vision/encoder_cpu.cpp
   ${VISION_ROOT}/src/vision/gemm_cpu.cpp
@@ -44,7 +43,6 @@ target_link_libraries(vision_core PUBLIC model_file platform Threads::Threads)
 # device side
 add_library(vision_cuda STATIC
   ${VISION_ROOT}/src/vision/encoder_cuda.cu
-  ${VISION_ROOT}/src/vision/encoder_region.cpp
   ${VISION_ROOT}/src/vision/vision_kernels.cu)
 target_include_directories(vision_cuda PUBLIC ${VISION_ROOT}/include ${VISION_ROOT}/src/vision)
 target_link_libraries(vision_cuda PUBLIC vision_core CUDA::cudart CUDA::cublas)
