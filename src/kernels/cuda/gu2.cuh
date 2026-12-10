@@ -500,7 +500,7 @@ void launch_dependent_smem(void (*kernel)(KArgs...), dim3 grid, size_t smem, cud
     cfg.dynamicSmemBytes = smem;
     cfg.stream = s;
     cfg.attrs = at;
-    cfg.numAttrs = pdl_kernel_ok((const void*) kernel) ? 1 : 0;   // the attribute only where griddepcontrol exists
+    cfg.numAttrs = 1;
     (void) cudaLaunchKernelEx(&cfg, kernel, args...);   // an error stays for the caller's check
 }
 
