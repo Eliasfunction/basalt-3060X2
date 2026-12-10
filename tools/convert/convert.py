@@ -257,10 +257,14 @@ def load_vision_helper():
     return pack_vision.vision_sections
 
 
-def export_tokenizer(first_gguf: Path, out_dir: Path) -> list[Path]:
-    """The tokenizer files (tools/tokenizer.py) of the model's first shard, written under `out_dir`/tokenizer."""
+def export_tokenizer(first_gguf: Path, out_dir: Path, kv: dict | None = None) -> list[Path]:
+    """The tokenizer files (tools/tokenizer.py) of the model's first shard (or of `kv`, the keys an architecture
+    rewrote), written under `out_dir`/tokenizer."""
     import tokenizer
-    tokenizer.extract(first_gguf, out_dir)
+    if kv is not None:
+        tokenizer.extract_metadata(kv, out_dir)
+    else:
+        tokenizer.extract(first_gguf, out_dir)
     return sorted(p for p in (out_dir / "tokenizer").iterdir() if p.is_file())
 
 
@@ -452,7 +456,11 @@ def convert(a) -> None:
         model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset(),
                               size_of=lambda name, t: arch.own_section_bytes(name, t))
         arch.split_source(model, {k: v for g in model.files for k, v in g.metadata.items()})
+        if getattr(a, "assistant", None):
+            arch.add_assistant(model, Path(a.assistant))
+            arch.draft_tokens = a.draft_tokens
         kv, tensors = source_tensors(model, arch.own_sections)
+        arch.derive_kv(model, kv)
         own = {n: model.where[n][1] for n in arch.own_sections if n in model.where}
         if not arch.side_sections:
             arch.check(kv, own)
@@ -518,7 +526,7 @@ def convert(a) -> None:
     try:
         with tempfile.TemporaryDirectory() as tmp:
             print("planning sections:" if dry else "writing sections:", flush=True)
-            for p in export_tokenizer(model.paths[0], Path(tmp)):
+            for p in export_tokenizer(model.paths[0], Path(tmp), kv if arch.own_tokenizer else None):
                 job.file(f"tokenizer/{p.name}", p)
             job.chunks("dense", dense.chunks())
             job.bytes("dense.index", dense.index_text())
@@ -1245,6 +1253,10 @@ def main():
     ap.add_argument("--mtp-source", metavar="DIR", help="the drafter's BF16 tensors written by tools/convert/mtp_fetch.py fetch")
     ap.add_argument("--mtp-dense", metavar="FILE", help="a tuned (self-distilled) mtp/dense section to embed (needs --mtp-source)")
     ap.add_argument("--draft-vocab", metavar="FILE", help="int32 token ids the draft head may propose (needs --mtp-source)")
+    ap.add_argument("--assistant", metavar="FILE",
+                    help="gemma4: llama.cpp's gemma4-assistant GGUF (the MTP drafter), stored as assistant.* tensors")
+    ap.add_argument("--draft-tokens", type=int, default=2, metavar="N",
+                    help="with --assistant: the drafts a step offers by default (--spec caps it at serve time)")
     ap.add_argument("--name")
     ap.add_argument("--compat-bf16", action="store_true",
                     help="convert small projections stored in another form to BF16 (rounds)")

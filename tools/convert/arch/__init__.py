@@ -73,6 +73,17 @@ class Arch:
     def check(self, kv: dict, own: dict) -> None:
         """Raise ConvertError when the source does not fit this architecture."""
 
+    # the tokenizer section is written from the kv derive_kv leaves (else from the first GGUF's own metadata)
+    own_tokenizer = False
+
+    def derive_kv(self, model, kv: dict) -> None:
+        """Adds to (or rewrites) the merged GGUF keys what the engine reads but the GGUF keeps elsewhere."""
+
+    def add_assistant(self, model, path) -> None:
+        """Joins a drafter GGUF (--assistant) to the source model."""
+        from model_sections import ConvertError
+        raise ConvertError(f"{self.name} packs take no --assistant drafter")
+
 
 REGISTRY: dict[str, Arch] = {}
 
@@ -84,5 +95,5 @@ def register(arch: Arch, *names: str) -> None:
 
 def for_architecture(name) -> Arch:
     """The rules for `general.architecture`; an architecture without its own entry is converted as Flash-Next."""
-    from . import qwen4exp  # noqa: F401  (register themselves)
+    from . import gemma4, qwen4exp  # noqa: F401  (register themselves)
     return REGISTRY.get(name) or REGISTRY["qwen4exp"]
