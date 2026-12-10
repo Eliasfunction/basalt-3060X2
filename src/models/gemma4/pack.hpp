@@ -23,7 +23,8 @@ struct Geometry {
     int n_layers = 0, n_embd = 0, n_vocab = 0, n_ff = 0;
     int n_head = 0, n_kv_swa = 0, n_kv_full = 0, hd_swa = 0, hd_full = 0, window = 0;
     bool k_eq_v = false;
-    float rms_eps = 1e-6f, rope_base = 1e6f, rope_base_swa = 1e4f, partial_rotary = 1.f, softcap = 0.f, embed_scale = 1.f;
+    float rms_eps = 1e-6f, rope_base = 1e6f, rope_base_swa = 1e4f, partial_rotary = 1.f, softcap = 0.f;
+    float embed_scale = 1.f;                      ///< sqrtf(n_embd): the token rows' scale, the drafter's input's too
     int64_t context_length = 0;
     std::vector<bool> swa;                        ///< per layer: a sliding-window layer
     DrafterGeometry drafter;

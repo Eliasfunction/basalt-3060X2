@@ -5,7 +5,6 @@ gemma4-assistant GGUF (the MTP drafter) joins the pack under `assistant.`.
 What llama.cpp keeps in its graph rather than its keys, derived into meta.gguf_kv for the engine (src/models/gemma4/pack.cpp):
   gemma4.attention.k_eq_v          the full layers have no attn_v (their keys are their values)
   gemma4.rope.partial_rotary_factor the share of rope_freqs that is 1 (the rest, huge, leave their pairs unturned)
-  gemma4.embedding_scale           sqrt(embedding_length) rounded to BF16, as the checkpoint's BF16 normalizer is
   gemma4.assistant.*               the drafter's geometry, from its gemma4-assistant.* keys
 The vocabulary is respelled for the engine's BPE (tools/tokenizer.py SENTENCEPIECE): a token's bytes are its text with
 U+2581 as a space, spelled in GPT-2's byte alphabet; a byte-fallback token (type 6) keeps its <0xNN> text; control and
@@ -13,7 +12,6 @@ user-defined tokens keep theirs.
 """
 from __future__ import annotations
 
-import math
 import re
 from pathlib import Path
 
@@ -24,13 +22,6 @@ from . import Arch, gguf_stem, register
 APACHE_TEXT = (Path(__file__).resolve().parent.parent / "qwen4-apache-2.0.txt").read_text(encoding="utf-8")
 ASSIST = "assistant."
 BYTE, CONTROL, USER_DEFINED, UNUSED = 6, 3, 4, 5
-
-
-def _bf16(x: float) -> float:
-    """x rounded to BF16 (nearest even), as a float."""
-    u = int(np.array([x], np.float32).view(np.uint32)[0])
-    u = (u + 0x7FFF + ((u >> 16) & 1)) & 0xFFFF0000
-    return float(np.array([u], np.uint32).view(np.float32)[0])
 
 
 def _respell(kv: dict) -> None:
@@ -101,7 +92,6 @@ class Gemma4(Arch):
             raise ConvertError("some full-attention layers have attn_v and some do not")
         kv[P + "attention.k_eq_v"] = not any(has_v)
         kv[P + "rope.partial_rotary_factor"] = self._partial(model, "rope_freqs.weight", int(kv[P + "attention.key_length"]))
-        kv[P + "embedding_scale"] = _bf16(math.sqrt(int(kv[P + "embedding_length"])))
         if (ASSIST + "rope_freqs.weight") in model.where:
             A = "gemma4-assistant."
             if self._partial(model, ASSIST + "rope_freqs.weight", int(kv[A + "attention.key_length"])) != \
@@ -109,6 +99,11 @@ class Gemma4(Arch):
                 raise ConvertError("the assistant's rope_freqs differ from the model's")
             if int(kv[A + "embedding_length_out"]) != int(kv[P + "embedding_length"]):
                 raise ConvertError("the assistant's output width is not the model's")
+            # its queries read the model's caches with the model's rotary tables (src/models/gemma4/model.cpp)
+            for k in ("rope.freq_base", "rope.freq_base_swa", "rope.dimension_count", "rope.dimension_count_swa",
+                      "attention.key_length", "attention.key_length_swa", "attention.sliding_window"):
+                if kv.get(A + k) != kv.get(P + k):
+                    raise ConvertError(f"the assistant's {k} ({kv.get(A + k)}) is not the model's ({kv.get(P + k)})")
             for k in ("block_count", "embedding_length", "feed_forward_length", "attention.head_count",
                       "attention.sliding_window_pattern"):
                 kv[P + "assistant." + k] = kv[A + k]

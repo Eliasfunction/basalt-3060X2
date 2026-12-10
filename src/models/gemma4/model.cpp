@@ -215,6 +215,10 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
             if (w.source < 0) return fail("the drafter reads a kind of layer the model does not have");
             w.sh = g.shape(w.source);
             w.sh.n_head = dg.n_head;
+            // its rows sit at the anchor's position, whose keys are not cached yet: session.cpp's draft_chain reads the
+            // keys up to pos - 1 as a row at pos - 1, so a window one short keeps llama.cpp's sliding mask at pos (keys
+            // pos - window + 1 .. pos - 1); the ring is indexed by its capacity, not the window
+            if (w.sh.window > 0) w.sh.window -= 1;
             w.rope = sw ? rope_swa_ : rope_full_;
             const std::string b = "assistant.blk." + std::to_string(l) + ".";
             const int64_t qd = (int64_t) w.sh.n_head * w.sh.hd;

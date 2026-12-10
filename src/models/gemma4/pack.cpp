@@ -3,9 +3,12 @@
 // The geometry is llama.cpp's gemma4 keys as the source GGUF has them: `attention.head_count_kv` per layer,
 // `attention.key_length` the full layers' head width and `attention.key_length_swa` the window layers'. What llama.cpp
 // keeps in its graph instead of its keys comes from the converter (tools/convert/arch/gemma4.py): `attention.k_eq_v` (the
-// full layers have no attn_v), `rope.partial_rotary_factor` (the share of rope_freqs that turns), `embedding_scale`
-// (sqrt(n_embd) rounded to BF16) and the drafter's `assistant.*`.
+// full layers have no attn_v), `rope.partial_rotary_factor` (the share of rope_freqs that turns) and the drafter's
+// `assistant.*`. The embedding scale is llama.cpp's sqrtf(n_embd) in fp32 (its graph's build_inp_embd and the assistant's
+// input), not the checkpoint's BF16-rounded normalizer: the engine answers as llama.cpp does on the same GGUF.
 #include "models/gemma4/pack.hpp"
+
+#include <cmath>
 
 namespace basalt::models::gemma4 {
 namespace {
@@ -76,8 +79,11 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     g.rope_base = (float) num("rope.freq_base");
     g.rope_base_swa = (float) num("rope.freq_base_swa");
     g.partial_rotary = (float) num("rope.partial_rotary_factor");
+    // llama.cpp turns n_rot dims of a head as NEOX pairs (i, i + n_rot / 2); the kernels pair i with i + hd / 2, so the
+    // rotary width must be the head's (a full layer's partial rotary is its rope_freqs, a window layer turns every pair)
+    const int rot_full = (int) num("rope.dimension_count"), rot_swa = (int) num("rope.dimension_count_swa");
     g.softcap = (float) num("final_logit_softcapping");
-    g.embed_scale = (float) num("embedding_scale");
+    g.embed_scale = std::sqrt((float) g.n_embd);
     g.context_length = (int64_t) num("context_length");
     if (kv->get("gemma4.expert_count")) {
         err = path + ": a Gemma 4 with routed experts (the 26B A4B): this build runs the dense models only";
@@ -99,8 +105,14 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         return false;
     }
     if (g.n_layers <= 0 || (int) g.swa.size() != g.n_layers || g.n_vocab <= 0 || g.n_embd % 256 || g.window <= 0 ||
-        g.softcap <= 0.f || g.embed_scale <= 0.f || g.partial_rotary <= 0.f || g.n_kv_swa <= 0 || g.n_kv_full <= 0) {
+        g.softcap <= 0.f || g.partial_rotary <= 0.f || g.n_kv_swa <= 0 || g.n_kv_full <= 0) {
         err = path + ": meta.gguf_kv's gemma4 geometry is incomplete";
+        return false;
+    }
+    if (rot_full != g.hd_full || rot_swa != g.hd_swa) {
+        err = path + ": rope.dimension_count " + std::to_string(rot_full) + " / _swa " + std::to_string(rot_swa) +
+              " are not the head widths " + std::to_string(g.hd_full) + " / " + std::to_string(g.hd_swa) +
+              " (the kernels pair each dim with the one half a head away)";
         return false;
     }
     for (int l = 0; l < g.n_layers; ++l) {
