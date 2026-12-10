@@ -294,35 +294,12 @@ bool dec_moe_layer_ok(const cpu::NativeFmt& f, bool has_peer) {
     return !has_peer && f.gu_act == cpu::kNativeActF32 && f.up_type == f.gu_type && f.n_embd % kDmThreads == 0;
 }
 
-static const void* dm_peer_fn(bool q2, bool mix = false) {
-    if (mix) return q2 ? dm_peer_fn_q1_m1() : dm_peer_fn_q0_m1();
-    return q2 ? dm_peer_fn_q1_m0() : dm_peer_fn_q0_m0();
-}
+// no peer window kernel in this single-card fork: a peer never starts (0 blocks), and a launch is refused
+int dec_moe_peer_blocks(bool) { return 0; }
 
-int dec_moe_peer_blocks(bool q2) {
-    int dev = 0, sms = 0, coop = 0, per = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, dev) != cudaSuccess ||
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, dm_peer_fn(q2), kDmThreads, 0) != cudaSuccess) {
-        cudaGetLastError();
-        return 0;
-    }
-    if (!coop || per <= 0) return 0;
-    return sms * per;
-}
-
-bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool q2) {
-    DmPeerArgs args = a;
-    args.gu2 = 1;
-    void* params[] = {&args};
-    const cudaError_t e = cudaLaunchCooperativeKernel(dm_peer_fn(q2, a.mixl != nullptr),
-                                                      dim3((unsigned) blocks),
-                                                      dim3(kDmThreads), params, 0, (cudaStream_t) stream);
-    if (e != cudaSuccess) {
-        basalt::log::error("basalt", "dec_moe_peer_launch: %s", cudaGetErrorString(e));
-        return false;
-    }
-    return true;
+bool dec_moe_peer_launch(const DmPeerArgs&, int, void*, bool) {
+    basalt::log::error("basalt", "dec_moe_peer_launch: this build has no peer window kernel");
+    return false;
 }
 
 __global__ void dm_table_put_kernel(const __grid_constant__ DmTablePut a) {
@@ -454,19 +431,5 @@ void dec_moe_vram(const NativeExpertLayout& L, const DmPlan* plan, const void* x
     check("dec_moe_vram");
 }
 
-void dec_moe_peer_math_test(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* start,
-                            int n_groups, const int32_t* tok, const int32_t* dst, const void* xq, void* scratch,
-                            float* out, void* stream, bool gu2) {
-    float* gate = (float*) scratch;
-    float* up = gate + (size_t) kDmCap * L.n_ff;
-    unsigned int* sync = (unsigned int*) (up + (size_t) kDmCap * L.n_ff);   // zeroed by the caller, left zeroed
-    int dev = 0, sms = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-    dm_test_kernel<<<(unsigned) sms, kDmThreads, 0, (cudaStream_t) stream>>>(L, grp_ptr, start, n_groups, tok, dst,
-                                                                              (const block_q8_1*) xq, gate, up, out, sync,
-                                                                              gu2);
-    check("dec_moe_peer_math_test");
-}
 
 }  // namespace basalt::kernels
