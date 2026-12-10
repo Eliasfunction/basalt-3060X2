@@ -325,8 +325,8 @@ def engine_groups(words: list[str]) -> list[list[str]]:
 
 
 # flag -> the console's name; a -mib or -gib flag's unit follows its value
-ENGINE_NAMES = {"max-context": "ctx", "pool-workers": "pool", "conversation-cache-mib": "ram-cache",
-                "vram-reserve-mib": "reserve"}
+ENGINE_NAMES = {"max-context": "ctx", "pool-workers": "pool", "conversation-cache-disk-mib": "disk-cache",
+                "conversation-cache-mib": "ram-cache", "vram-reserve-mib": "reserve"}
 UNIT_SUFFIXES = {"-mib": "MiB", "-gib": "GiB"}
 
 
@@ -347,7 +347,7 @@ def start_items(file_words: list[str], cli_words: list[str], grammar: tuple[bool
     last = {g[0]: i for i, g in enumerate(groups)}
     items = []
     for i, g in enumerate(groups):
-        if last[g[0]] != i:
+        if last[g[0]] != i or (g[0] == "--conversation-cache-dir" and not debug):
             continue
         items.append(engine_item(g))
     if grammar is not None:
@@ -449,6 +449,9 @@ def checked_sampling(req: dict) -> None:
         value = req.get(key)
         if value is not None and not ok(value):
             raise ValueError(f"{key}: expected {expected}, not {value!r}")
+    cd = req.get("cache_disk")
+    if cd is not None and not isinstance(cd, bool):
+        raise ValueError(f"cache_disk: expected true or false, not {cd!r}")
     rd = req.get("relaxed_drafting")
     if rd is not None and rd is not False and not (_num(rd) and 0 <= rd <= 1):
         raise ValueError(f"relaxed_drafting: expected false or a number 0..1, not {rd!r}")

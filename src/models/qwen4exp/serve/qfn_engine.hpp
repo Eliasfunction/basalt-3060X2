@@ -19,6 +19,7 @@
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/core/conversation_memory.hpp"
+#include "basalt/core/conversation_store.hpp"
 #include "basalt/core/expert_source.hpp"
 #include "basalt/core/pinned.hpp"
 #include "basalt/platform/file.hpp"

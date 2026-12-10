@@ -31,7 +31,7 @@ from serve.config import PENALTY_WINDOW_MAX, _num, checked_sampling
 from serve.frontend import anthropic_to_messages, forced_call, openai_to_messages
 from serve.api.openai import checked_n, checked_return_progress, checked_stream_options, finish_reason, openai_chunks, openai_collect
 from serve.api.responses import ResponsesError
-from serve.prompt import CTX_SLACK, PromptText, primed
+from serve.prompt import CACHE_DISK_KEY, CTX_SLACK, PromptText, primed
 from serve.security import host_allowed, host_names_for, key_matches, origin_allowed, peer_of, remote_reason
 from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
@@ -1236,6 +1236,8 @@ def make_handler(target: Service | Router):
                 order = g("sampler_order")
             checked_sampling({"mirostat": g("mirostat"), "samplers_order": order,
                               "rep_pen_slope": g("rep_pen_slope")})
+            if g(CACHE_DISK_KEY) is not None:
+                s[CACHE_DISK_KEY] = g(CACHE_DISK_KEY)
             return s
 
         def _completions(self, req):

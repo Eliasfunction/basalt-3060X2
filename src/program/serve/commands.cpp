@@ -189,14 +189,19 @@ Flow Runtime::dispatch() {
                                                            // finished then: idle now, so wait for it here
         round_end_ = {};   // idle: the gap from here to a later first round is not command work
         kv_ceiling_note();   // between requests too: the free VRAM also moves without the KV
-        // idle: once no line has come for a second (a client's next turn usually comes sooner), the idle
-        // conversations whose time is up leave VRAM, one at a time while no line waits
+        // idle: once no line has come for a second (a client's next turn usually comes sooner), what a crash would
+        // lose goes to disk, then the idle conversations whose time is up leave VRAM, one at a time while no line
+        // waits
         bool got = false, parking = true;
         std::string pe;
-        while (!got && parking) {
+        while (!got && (disk.enabled() || parking)) {
             const int r = next_line_within(line, 1000);
             if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
             got = r == 1;
+            while (!got && !(got = try_next_line(line)) && disk.enabled()) {
+                const BusyScope busy_scope("spill to disk");
+                if (spill_to_disk(false, 1) == 0) break;
+            }
             if (got) break;
             if (parking) {
                 const BusyScope busy_scope("park idle");

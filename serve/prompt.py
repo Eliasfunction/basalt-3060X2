@@ -11,6 +11,8 @@ from serve.engine.errors import split_err
 
 CTX_SLACK = 8               # the engine rejects prompt + max_new + 8 > context
 REPLY_KEY = "_reply"        # sampling key: the prompt's token count where the reply this request continues begins
+# request field: false keeps the conversation off the engine's disk tier (never written, never read; RAM and VRAM only)
+CACHE_DISK_KEY = "cache_disk"
 
 
 def room_error(n: int, ctx: int) -> ValueError:

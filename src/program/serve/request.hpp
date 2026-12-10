@@ -44,6 +44,7 @@ protected:
     std::string req_bias_text{};   // logit_bias=id:value,...: added to the verifier's logits (see ver.set_logit_bias)
     bool req_bias_present{};
     bool req_hanja_filter = true;
+    bool req_no_disk{};   ///< cache_disk=0: this conversation is never written to (nor read from) the disk tier
     bool req_in_answer = true;
     int64_t req_gprompt{};
     int64_t req_reply{};   ///< reply=N: the first N ids are the prompt, the rest the reply being written (no turn begins there)
@@ -97,6 +98,8 @@ protected:
     std::optional<basalt::core::SavedConversation> incoming{};
     int64_t in_tokens{};
     bool in_live{};
+    basalt::core::ConversationStore::Match on_disk{};
+    bool from_disk{};
     Clock::time_point restore_t0{};
     int64_t read_from{};
 

@@ -90,7 +90,8 @@ Flow Request::restore() {
     };
     if (in_slot) {
         slot_draft_out();
-        solo_book = {std::move(runtime_.live), std::move(runtime_.live_imgs), runtime_.live_ok, std::move(runtime_.checks)};
+        solo_book = {std::move(runtime_.live), std::move(runtime_.live_imgs), runtime_.live_ok, runtime_.live_no_disk,
+                     std::move(runtime_.checks)};
         runtime_.solo_out = &solo_book;   // idle while this request works in its slot
         slot_swapped = true;
         BSlot& sb = runtime_.bs[(size_t) slot_b];
@@ -98,8 +99,10 @@ Flow Request::restore() {
         runtime_.live_imgs.clear();
         runtime_.checks.clear();
         runtime_.live_ok = false;
+        runtime_.live_no_disk = false;
         if (sb.cached) {
             runtime_.live = sb.ids;
+            runtime_.live_no_disk = sb.no_disk;
             runtime_.live_imgs = sb.imgs;
             runtime_.live_ok = runtime_.o.prompt_cache > 0;
             runtime_.checks = std::move(sb.checks);
@@ -126,6 +129,7 @@ Flow Request::restore() {
         own_partial_chunk = s0.partial_chunk;
         runtime_.live = std::move(s0.ids);
         runtime_.live_imgs = std::move(s0.imgs);
+        runtime_.live_no_disk = runtime_.live_no_disk || s0.no_disk;   // the chains merge below
         runtime_.live_ok = runtime_.o.prompt_cache > 0;
         merge_slot_checkpoints(s0.checks, runtime_.checks,
                                [](const int32_t* a, size_t n_ids, const int32_t* b) {
@@ -187,9 +191,14 @@ Flow Request::restore() {
             }
     parked = runtime_.conversations->best(ids32, runtime_.req_imgs);
 
-    in_tokens = parked.tokens;   // where the incoming image continues: the RAM tier's match
+    in_tokens = parked.tokens;   // where the incoming image continues: the RAM tier's match or the disk's
     in_live = parked.live;
-    if (parked.tokens > std::max(resume, slot_tokens)) incoming.emplace(runtime_.conversations->take(parked.index));
+    // the disk tier, when it holds a longer start than every other source: read back cut at its match, after the
+    // RAM guard's wait below (the read takes RAM); never for a cache_disk=0 request
+    on_disk = runtime_.disk.enabled() && !req_no_disk ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs)
+                       : basalt::core::ConversationStore::Match{};
+    from_disk = on_disk.tokens > std::max({resume, slot_tokens, parked.tokens});
+    if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) incoming.emplace(runtime_.conversations->take(parked.index));
     // RAM below the guard's floor (another program's peak): shed (after the conversation this request
     // continues is taken out of the cache), then let it come back before the request starts; a STOP ends the
     // wait, and the request then ends as cancelled.  A request that only continues the live conversation by a
@@ -206,7 +215,7 @@ Flow Request::restore() {
             basalt::log::info("basalt serve", "RAM low (%llu MiB free < %llu MiB guard), as through the last wait: "
                               "the request starts without waiting", (unsigned long long) (avail >> 20),
                               (unsigned long long) (floor >> 20));
-        } else if (!basalt::platform::ram_continues_live(from_live && !incoming && slot_source < 0,
+        } else if (!basalt::platform::ram_continues_live(from_live && !incoming && !from_disk && slot_source < 0,
                                                           n - resume)) {
             uint64_t avail = 0, floor = 0;
             (void) basalt::platform::ram_guard_level(&avail, &floor);
@@ -249,6 +258,35 @@ Flow Request::restore() {
                                   waited() / 1000.0, (unsigned long long) (avail >> 20), (unsigned long long) (floor >> 20));
             }
             basalt::core::progress_at("request");
+        }
+    }
+    if (from_disk) {
+        const uint64_t need = runtime_.disk.load_bytes(on_disk);
+        const uint64_t floor = std::max<uint64_t>((uint64_t) runtime_.o.conversation_cache_min_free_mib << 20, runtime_.disk_floor);
+        const auto t0 = Clock::now();
+        basalt::core::SavedConversation image;
+        std::string de;
+        if (basalt::core::Admission why; !runtime_.capture_admit(need, floor, &why)) {
+            basalt::log::warn("basalt serve", "conversation cache: %lld tokens on disk not read: %s",
+                              (long long) on_disk.tokens, basalt::core::conversation_refusal(why).c_str());
+        } else if (!runtime_.disk.load(on_disk, image, de)) {
+            basalt::log::warn("basalt serve", "conversation cache: reading from disk failed (%s); the file is "
+                              "dropped", de.c_str());
+        } else {
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            basalt::log::info("basalt serve", "conversation cache: read %lld tokens from disk in %.1f ms "
+                              "(%.2f GB of state)", (long long) on_disk.tokens, ms, (double) image.bytes() / 1e9);
+            incoming.emplace(std::move(image));
+            in_tokens = on_disk.tokens;
+            in_live = true;
+        }
+        if (!incoming) {   // not read: the RAM tier's match, when the shed left one
+            const auto again = runtime_.conversations->best(ids32, runtime_.req_imgs);
+            if (again.tokens > std::max(resume, slot_tokens)) {
+                incoming.emplace(runtime_.conversations->take(again.index));
+                in_tokens = again.tokens;
+                in_live = again.live;
+            }
         }
     }
     if (incoming) slot_source = -1;
@@ -302,6 +340,7 @@ Flow Request::restore() {
                 runtime_.live = runtime_.bs[(size_t) slot_source].ids;
             }
             runtime_.live_imgs = slot_ck != nullptr ? slot_ck->imgs : runtime_.bs[(size_t) slot_source].imgs;
+            runtime_.live_no_disk = runtime_.live_no_disk || runtime_.bs[(size_t) slot_source].no_disk;
             resume = slot_tokens;
             from_live = true;
             basalt::log::info("basalt batch", "slot %d gave back %lld tokens of this conversation (%s) in "
@@ -318,6 +357,7 @@ Flow Request::restore() {
     if (incoming) {
         runtime_.live = std::move(incoming->live.ids);
         runtime_.live_imgs = std::move(incoming->live.imgs);
+        runtime_.live_no_disk = incoming->no_disk;   // its chain replaces the session's
         adopt_checkpoints();
         resume = in_tokens;
         from_live = in_live;
@@ -339,6 +379,7 @@ Flow Request::restore() {
     if (resume == 0) {
         if (!session_reset()) return Flow::error;
         runtime_.checks.clear();
+        runtime_.live_no_disk = false;   // nothing of the conversation before is left
     } else if (!from_live) {
         ConvCheckpoint* c = nullptr;
         for (ConvCheckpoint& k : runtime_.checks) if ((int64_t) k.ids.size() == resume) c = &k;
@@ -348,6 +389,9 @@ Flow Request::restore() {
             return Flow::error;
         }
     }
+    // from here the session holds this request's tokens: a cache_disk=0 request marks the conversation, and what it
+    // continued from keeps its own mark (the stricter of the two wins)
+    runtime_.live_no_disk = runtime_.live_no_disk || req_no_disk;
     draft_begin();
     read_from = resume;
     drop_stale_reuse();   // another session may have overwritten the cells since

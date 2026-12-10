@@ -60,7 +60,7 @@ from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines
 from serve.engine.flags import flag_value
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck, WakeBlocked, split_err
 from serve.engine.slots import AdmissionQueue
-from serve.prompt import REPLY_KEY, PromptText, room_error
+from serve.prompt import CACHE_DISK_KEY, REPLY_KEY, PromptText, room_error
 from serve.util import vram
 from serve.util.console import tagged
 from serve.util.loglevel import STAMP_FORMAT, unstamp
@@ -84,6 +84,7 @@ PP_SLACK = 3.0
 # says nothing for this long is ended, and the next request starts it again.
 ENGINE_READY_S = 900.0
 QUIT_S = 20.0            # an engine's time to end after QUIT
+QUIT_DISK_S = 300.0      # ... with a disk tier: it writes the conversations it holds first
 
 
 def conversation_facts(line: str) -> dict:
@@ -297,7 +298,7 @@ class ProcessEngine:
                  env: dict | None = None, lazy: bool = False):
         self.spawn = (engine_bin, list(args), cwd, log, env)   # to start it again
         self.model_path = flag_value(args, "--model") or ""
-        self.quit_s = QUIT_S
+        self.quit_s = QUIT_DISK_S if (flag_value(args, "--conversation-cache-disk-mib") or "0") != "0" else QUIT_S
         self.log_path = log
         if "slot_cv" not in self.__dict__:               # restart() wakes waiters even when the start failed
             self.slot_cv = threading.Condition()
@@ -1030,6 +1031,9 @@ class ProcessEngine:
         hf = sampling.get("hanja_filter")
         if isinstance(hf, bool):
             keys += f" hanja_filter={int(hf)}"
+        # "cache_disk": false - this conversation never reaches the engine's disk tier (not written, not read)
+        if sampling.get(CACHE_DISK_KEY) is False:
+            keys += " cache_disk=0"
         return keys + bias_key(sampling.get(BIAS_KEY)) \
             + gram + gp + rk + logprobs_key(sampling.get(LOGPROBS_KEY))
 

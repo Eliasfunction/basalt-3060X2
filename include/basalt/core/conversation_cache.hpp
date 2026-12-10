@@ -340,6 +340,9 @@ struct SavedConversation {
     std::vector<ConversationKv> kv; // main layers followed by the draft layer
     /// an idle batch slot's conversation moved out of VRAM (ConversationCache::put_slot): outside the byte budget
     bool from_slot = false;
+    /// a request asked that this conversation never reach the disk tier (`cache_disk=0`): it stays in VRAM and RAM
+    /// only, and so does every conversation that continues from it or shares cells with it
+    bool no_disk = false;
     // with a layer split, the later stages' own images, one per stage, in stage order
     std::vector<SavedConversation> stage_images;
 
@@ -470,11 +473,14 @@ public:
     }
 
     /// An idle batch slot's conversation, out of VRAM: kept whatever the byte budget (the caller has admitted its
-    /// RAM), at most `keep` of them; the longest parked leaves first.
+    /// RAM), at most `keep` of them; the longest parked leaves first (to the tier below when spilling).
     void put_slot(SavedConversation&& image, size_t keep) {
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints);
         while (slot_count_ > 0 && slot_count_ >= keep && evict_oldest(true)) {}
-        if (keep == 0) return;
+        if (keep == 0) {
+            spill(std::move(image));
+            return;
+        }
         image.from_slot = true;
         const size_t n = image.bytes();
         entries_.push_back(std::move(image));
@@ -490,14 +496,26 @@ public:
     /// make_room evicts this way for the CONTAINER budget; without this loop
     /// the RAM gate refuses every new session while every old park stays.
     template <class Fits>
-    size_t evict_until_fits(Fits fits) {
+    size_t evict_until_fits(Fits fits) { return evict_until_fits(fits, [] {}); }
+
+    /// With spilling on, evict_oldest only MOVES the park into spilled_ (which otherwise
+    /// waits for the RAM guard to drain it), so the RAM this gate is short of comes back
+    /// only once drain() hands those parks to the tier below; without that the loop can
+    /// empty the park tier and free nothing.
+    template <class Fits, class Drain>
+    size_t evict_until_fits(Fits fits, Drain drain) {
         size_t n = 0;
         while (!fits()) {
             if (!evict_oldest(false)) break;
             ++n;
+            if (spill_) drain();
         }
         return n;
     }
+
+    /// With spilling on, what make_room evicts waits in take_spilled() for the tier below (the disk) instead of going.
+    void set_spill(bool on) { spill_ = on; }
+    std::vector<SavedConversation> take_spilled() { return std::exchange(spilled_, {}); }
 
     // Drop the parked entries an outgoing conversation (its live tokens and checkpoint chain) supersedes:
     // the same conversation a turn back, whose DEEPEST checkpoint the outgoing chain still holds, so all it adds
@@ -534,9 +552,11 @@ public:
     }
     size_t superseded() const { return superseded_; }
 
-    // Drop every parked conversation and the retained K/V buffers, to give their RAM back; returns their bytes.
+    // Drop every parked conversation and the retained K/V buffers, to give their RAM back; returns their bytes.  With
+    // spilling on, the conversations wait in take_spilled() for the tier below, as make_room's evictions do.
     size_t clear() {
         const size_t freed = bytes();
+        for (auto& e : entries_) spill(std::move(e));
         entries_.clear();
         bytes_ = 0;
         slot_bytes_ = 0;
@@ -572,6 +592,7 @@ private:
             SavedConversation gone = std::move(entries_[i]);
             entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
             forget(gone);
+            spill(std::move(gone));
             ++evictions_;
             return true;
         }
@@ -580,6 +601,12 @@ private:
     size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0;
     size_t slot_bytes_ = 0, slot_count_ = 0;
     std::deque<SavedConversation> entries_; // least recently active first
+    // what leaves RAM waits for the disk tier, except a conversation that must not reach it (it just goes)
+    void spill(SavedConversation&& gone) {
+        if (spill_ && !gone.no_disk) spilled_.push_back(std::move(gone));
+    }
+    bool spill_ = false;
+    std::vector<SavedConversation> spilled_;
     ConversationKvReuse reuse_;
     const void* reuse_owner_ = nullptr;
 };

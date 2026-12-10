@@ -8,6 +8,7 @@
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/conversation_memory.hpp"
+#include "basalt/core/conversation_store.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/logit_bias.hpp"
@@ -142,17 +143,19 @@ public:
     /// Writes the `CONV` line with the RAM tier's figures (a restore adds the tokens it returned and its ms), for
     /// every model after it parks or restores a conversation.
     void report_conversations(long long restored = -1, double restored_ms = 0);
-    /// Once per drop below the RAM guard's floor, between steps: the parked conversations leave RAM, the checkpoint
-    /// blocks kept for reuse are freed and the heap's free pages return to the OS. The checkpoints stay: a request may already resume from one.
+    /// Once per drop below the RAM guard's floor, between steps: the parked conversations leave RAM (to the disk tier
+    /// when it is on and holds no copy of them yet, the others are dropped), the checkpoint blocks kept for reuse are
+    /// freed and the heap's free pages return to the OS. The checkpoints stay: a request may already resume from one.
     void shed_if_low();
     /// From READY on the RAM guard watches MemAvailable against the reserve (--ram-reserve-mib); with 0 it never
-    /// starts.
+    /// starts. The disk tier keeps a GiB above that floor either way.
     void start_guard();
     virtual int64_t slot_context(int slot) const = 0;
     virtual bool copy_to_slot(int b, const std::vector<int32_t>& ids, std::string& e) = 0;
     virtual bool slots_share_cells() const { return true; }   // one slot's positional state can be copied to another
     virtual bool slot0_solo() const = 0;   // slot 0 of the batch windows is the solo session
     virtual void enc_command(const std::string& cmd) = 0;
+    virtual size_t spill_to_disk(bool at_exit, size_t limit) = 0;
     virtual bool park_idle_engine(std::string& e) = 0;
     virtual void kv_ceiling_note() {}   // a model with an elastic KV sends its ceiling again when it moves
     // ---- the console's figures (console_stats.hpp), once the server sends STATS
@@ -233,6 +236,10 @@ public:
     std::vector<ImgKey> live_imgs{};
     std::vector<ImgKey> req_imgs{};
     bool live_ok{};
+    /// `live` and `checks` hold what a `cache_disk=0` request read or wrote: never written to the disk tier.  Set at
+    /// each request's restore (Request::mark_no_disk) and carried wherever the conversation moves (a slot, the
+    /// SoloBook, a parked image); anything that continues from such a conversation keeps the mark.
+    bool live_no_disk{};
     std::vector<ConvCheckpoint> checks{};
     /// The checkpoint save in flight (see ckd_finish).  Declared after `checks`: its wait runs before their bytes are freed.
     basalt::core::CheckpointDeferral ckd{};
@@ -272,6 +279,14 @@ public:
     uint64_t check_clock{};
     std::optional<basalt::core::ConversationCache> conversations;
     basalt::core::RefusalEpisodes parking_refusals;
+    // the disk tier under it (--conversation-cache-dir): what leaves the session or the RAM cache is written there,
+    // and a prompt that starts with a stored conversation reads it back, after a restart too
+    basalt::core::ConversationStore disk{};
+    virtual int64_t disk_min_tokens() const = 0;
+    static constexpr int64_t kDiskStaleTokens = 4096;   // a stored copy this close to the chain's end is kept
+    static constexpr uint64_t kDiskQueueCap = 4ull << 30;   // images waiting for the writer, in RAM
+    uint64_t disk_floor{};
+    bool disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks);
     int64_t pp_total{};
     int64_t pp_from{};
     int64_t pp_next_check{};
@@ -345,6 +360,7 @@ public:
         // instead of reading its history again (see `slot_source` in the request path).
         std::vector<int32_t> ids;
         bool cached = false;           ///< idle, and its sessions still hold `ids`
+        bool no_disk = false;          ///< `ids` came from a cache_disk=0 request (as Runtime::live_no_disk)
         double idle_busy = 0;          ///< the busy clock (busy_now) when it last became idle holding `ids`
         double park_noted = -1;        ///< the idle_busy whose stay in VRAM for want of RAM was logged
         std::vector<ImgKey> imgs;      ///< the pictures in `ids`: a later request reuses them only with the same ones
@@ -453,9 +469,11 @@ public:
         std::vector<int32_t> live;
         std::vector<ImgKey> live_imgs;
         bool live_ok = false;
+        bool no_disk = false;
         std::vector<ConvCheckpoint> checks;
     };
     SoloBook* solo_out{};
+    bool solo_no_disk() const { return solo_out != nullptr ? solo_out->no_disk : live_no_disk; }
     /// Clears the solo session's bookkeeping (or its stashed SoloBook while an in-slot request works on slot > 0).
     /// Must be called whenever slot 0's KV cells are trimmed to 0 / evicted so no stale checkpoints survive in `checks`.
     void clear_solo_book() {
