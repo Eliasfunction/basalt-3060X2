@@ -465,6 +465,8 @@ private:
     bool move_routed_below(int64_t first, const char* why, std::string& e,
                            const std::vector<serve_loans::LentEntry>* lent_out = nullptr);
     bool kv_drain(std::string& e);
+    bool shrink_tail(int64_t keep, const char* why, std::vector<int32_t>& off, std::string& e);
+    int64_t loan_home_slots();
     bool graph_room(uint64_t bytes, std::string& e);
     bool cache_regrow(std::string& e);
     bool peer_take(const std::vector<int32_t>& off, std::string& e);

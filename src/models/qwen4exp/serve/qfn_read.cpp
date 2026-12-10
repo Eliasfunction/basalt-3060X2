@@ -106,6 +106,16 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
     // `auto:N` and a fixed N keep the operator's number.  (Chunking changes the GEMM tiles and so the rounding of
     // a prompt's K/V; the answers can differ from another chunking by greedy near-ties.)
     int64_t cap = rt_.read_cap();
+    // the RAM-homes default: a loan whose experts' homes RAM holds (loan_home_slots), so none is read from the model file
+    if (const int64_t lim = rt_.loan_home_slots();
+        lim != std::numeric_limits<int64_t>::max() && !rt_.pf_parts.empty() && rt_.pf_parts[0].first >= 0) {
+        const int64_t lc = engine_local::biggest_chunk(cap, [&](int64_t t) { return rt_.part_slots(rt_.pf_parts[0], t) <= lim; });
+        if (lc < cap) {
+            basalt::log::info("basalt serve", "prompt loan: chunk %lld -> %lld tokens, so its experts' RAM homes fit "
+                              "(%lld slots)", (long long) cap, (long long) std::max<int64_t>(256, lc), (long long) lim);
+            cap = std::max<int64_t>(256, lc);
+        }
+    }
     // Loan limits beside decoding slots: the loan stays within kLendCapDecoding slots (they keep their experts in
     // the cache) and takes only slots whose expert has a RAM copy (a lent slot is refilled from RAM, never read
     // from the file, while the slots decode).  A read that runs alone, on an idle engine or while the slots wait

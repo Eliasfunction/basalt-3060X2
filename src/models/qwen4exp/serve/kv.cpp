@@ -265,6 +265,25 @@ bool QfnEngine::peer_due_apply(std::string& e) {
     return true;
 }
 
+// The cache's tail from `keep` bytes on goes (`why` takes it): the routed experts there move below it first (an admission
+// beside decoding slots), the rest get RAM homes (the RAM-homes default), and the experts it held are no longer resident.
+// `off`: those experts.
+bool QfnEngine::shrink_tail(int64_t keep, const char* why, std::vector<int32_t>& off, std::string& e) {
+    if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), why, e)) return false;
+    if (!home_before_taking(xcache.slots_after_shrink(keep), why, e)) return false;
+    if (!xcache.shrink(keep, e)) return false;
+    const int64_t live = xcache.slots();
+    for (size_t i = 0; i < host_res.size(); ++i)
+        if (host_res[i] >= live) {
+            vram_evicted.emplace_back((int32_t) i, host_res[i]);
+            host_res[i] = basalt::core::kNotResident;
+            off.push_back((int32_t) i);
+        }
+    res_upload();
+    relend();
+    return true;
+}
+
 // `shrink` false: only VRAM that is free now (a prompt read is running beside the windows, its loan in the
 // cache's last slots) - false with `e` empty when that is not enough
 // `min_cells`: when `cells` would take the cache below its floor, as many as leave it, down to these
@@ -326,33 +345,36 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
         // whole tail segments: everything from the first one at or past `keep` goes
         const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
         const int64_t keep = std::max<int64_t>(0, (xcache.mapped_bytes() - (add - room)) / gran * gran);
-        if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), "elastic KV", e)) return false;
-        if (!home_before_taking(xcache.slots_after_shrink(keep), "elastic KV", e)) return false;
-        if (!xcache.shrink(keep, e)) return false;
-        const int64_t live = xcache.slots();
         std::vector<int32_t> off;
-        for (size_t i = 0; i < host_res.size(); ++i)
-            if (host_res[i] >= live) {
-                vram_evicted.emplace_back((int32_t) i, host_res[i]);
-                host_res[i] = basalt::core::kNotResident;
-                off.push_back((int32_t) i);
-            }
-        res_upload();
-        relend();
+        if (!shrink_tail(keep, "elastic KV", off, e)) return false;
         // a long prompt's cells take a block of CUDA0's cache: its experts go to the peer; a short request's few
         // are left to the adaptive rounds
         if (cells - had >= kPeerTakeCells && !peer_take(off, e)) return false;
     }
-    {   // what the shrink freed, against what the grow needs: a cache that cannot give more leaves the request short of room
+    // what the shrink freed, against what the grow needs.  Memory taken meanwhile (the RAM homes' page-locked pages map
+    // into the device's address space) can leave it short: the cache then gives the shortfall too, down to its floor, and
+    // only a cache that cannot give more leaves the request short of room
+    for (int tries = 0;; ++tries) {
         size_t fa = 0, ta = 0;
         basalt::core::gpu_mem_info(&fa, &ta);
-        const int64_t left = std::max<int64_t>(0, (int64_t) fa - ((int64_t) o.vram_reserve_mib << 20) - headroom);
-        if (add > left) {
+        const int64_t left = (int64_t) fa - ((int64_t) o.vram_reserve_mib << 20) - headroom;
+        if (add <= left) break;
+        const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
+        const int64_t keep = std::max<int64_t>(0, (xcache.mapped_bytes() - (add - left)) / gran * gran);
+        if (tries >= 2 || !xcache.segmented() || keep >= xcache.mapped_bytes() ||
+            xcache.slots_after_shrink(keep) < cache_floor_slots()) {
             kv_short = true;
             e = "elastic KV: +" + std::to_string(add >> 20) + " MiB of KV and state would pass the VRAM the pool may use (" +
-                std::to_string(left >> 20) + " MiB left above the reserve and the window graphs' room)";
+                std::to_string(std::max<int64_t>(left, 0) >> 20) + " MiB left above the reserve and the window graphs' room, " +
+                "the expert cache at " + std::to_string(xcache.slots()) + " slots, its floor " +
+                std::to_string(cache_floor_slots()) + ")";
+            basalt::log::warn("basalt serve", "%s", e.c_str());
             return false;
         }
+        basalt::log::info("basalt serve", "elastic KV: %lld MiB short after the shrink: the expert cache gives that too",
+                          (long long) ((add - left) >> 20));
+        std::vector<int32_t> off;
+        if (!kv_drain(e) || !shrink_tail(keep, "elastic KV", off, e)) return false;
     }
     if (!basalt::core::session_kv_map(s, cells, e)) {
         kv_short = e.rfind(basalt::core::kKvNoVram, 0) == 0;   // no VRAM beyond the prediction: the request waits for room, as a refused fit
@@ -386,19 +408,8 @@ bool QfnEngine::graph_room(uint64_t bytes, std::string& e) {
         e = "the batch window's graphs would take the expert cache below the slots the next prompt chunk needs";
         return false;
     }
-    if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), "batch window graphs", e)) return false;
-    if (!home_before_taking(xcache.slots_after_shrink(keep), "batch window graphs", e)) return false;
-    if (!xcache.shrink(keep, e)) return false;
-    const int64_t live = xcache.slots();
     std::vector<int32_t> off;
-    for (size_t i = 0; i < host_res.size(); ++i)
-        if (host_res[i] >= live) {
-            vram_evicted.emplace_back((int32_t) i, host_res[i]);
-            host_res[i] = basalt::core::kNotResident;
-            off.push_back((int32_t) i);
-        }
-    res_upload();
-    relend();
+    if (!shrink_tail(keep, "batch window graphs", off, e)) return false;
     basalt::log::info("basalt serve", "batch window graphs: +%.0f MiB, the expert cache %lld -> %lld slots, in %.1f ms",
                       (double) add / 1048576.0, (long long) before, (long long) xcache.slots(),
                       std::chrono::duration<double, std::milli>(Clock::now() - t0).count());

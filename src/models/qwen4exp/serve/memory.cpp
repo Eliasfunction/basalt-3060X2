@@ -4,6 +4,7 @@
 #include "qfn_engine.hpp"
 
 #include "basalt/core/host_plan.hpp"
+#include "basalt/platform/memory.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -132,6 +133,20 @@ bool QfnEngine::home_before_taking(int64_t first, const char* why, std::string& 
     basalt::log::warn("basalt serve", "%s: %s; their experts are read from the model file", why, e.c_str());
     e.clear();
     return true;
+}
+
+// The RAM-homes default: the most cache slots a prompt's loan may take, so its experts' homes stay within
+// kLoanHomesBytes and the RAM free above the floor (a loan past that would read its experts from the model file, which
+// is what slowed long reads).  A smaller loan means a smaller chunk: its buffers are what the slots hold.  INT64_MAX
+// outside that mode.
+int64_t QfnEngine::loan_home_slots() {
+    if (!o.ram_homes || !src.complement_ready()) return INT64_MAX;
+    constexpr uint64_t kLoanHomesBytes = 4ull << 30;   // the RAM a loan's homes take at most
+    constexpr uint64_t kKeepFree = 1ull << 30;          // beside the homes reserve: what the rest of the engine takes meanwhile
+    const uint64_t free_ram = basalt::platform::ram_budget(nullptr, o.resident_pin);
+    const uint64_t room = std::min(kLoanHomesBytes, free_ram > kKeepFree ? free_ram - kKeepFree : 0);
+    const uint64_t blob = std::max<uint64_t>(1, basalt::kernels::cpu::expert_layout().max_blob);
+    return (int64_t) (room / blob);
 }
 
 // The RAM-homes default: every expert in a slot again gives its RAM home up (the KV gave its cells back, or a prompt's
