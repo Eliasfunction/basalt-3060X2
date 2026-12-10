@@ -17,7 +17,7 @@ bool ple_ram_fits(uint64_t table_bytes) {
     const uint64_t avail = known ? hm.available : 0;   // the tighter of the host and its memory cgroup
     const bool fits = known && avail >= table_bytes + kPleRamHeadroom;
     basalt::log::info("basalt generate", "--ple-io auto: table %.1f GiB, %.1f GiB available -> %s", (double) table_bytes / (1ull << 30),
-                      (double) avail / (1ull << 30), fits ? "locked in RAM" : "read from the SSD");
+                      (double) avail / (1ull << 30), fits ? "into RAM (locked where the memlock limit allows)" : "read from the SSD");
     return fits;
 }
 }  // namespace
