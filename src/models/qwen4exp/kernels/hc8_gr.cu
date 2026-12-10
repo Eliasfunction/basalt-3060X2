@@ -9,7 +9,6 @@
 // Every token's values come from the same operations in the same order whatever the token count.
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
-#include "basalt/core/diag.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -260,8 +259,7 @@ constexpr int DS_THREADS = 256;
 constexpr int DS_RPW = RB / (DS_THREADS / 32);  // rows per warp
 constexpr int kMaxSlices = 10;                  // hc * n_embd up to 10240
 constexpr int kMaxRows = 324;                   // lr + inject rows
-constexpr int kMinRB = 8;                       // the smallest row block of the down-norm kernels (--exp hc8_rb)
-constexpr int kMaxRB = (kMaxRows + kMinRB - 1) / kMinRB;
+constexpr int kMaxRB = (kMaxRows + RB - 1) / RB;
 constexpr int kPool = 32;                       // one slot per issuing stream
 __device__ float g_hc8_part[kPool][kMaxSlices * kMaxRows * MT];
 __device__ unsigned g_hc8_cnt[kPool][kMaxRB];
@@ -360,7 +358,6 @@ struct DownSmem {
 };
 
 // block (slice s, row block rb) of the down projection: the slice's partial row sums and its sums of squares
-template <int RBT>
 __device__ __forceinline__ void down_norm_tile(const Hc8Gr& p, int pool, int s, int rb, DownSmem& sm) {
     float (&xs)[MT][G8][33] = sm.xs;
     float (&red)[DS_THREADS / 32][MT] = sm.red;
@@ -368,10 +365,9 @@ __device__ __forceinline__ void down_norm_tile(const Hc8Gr& p, int pool, int s, 
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int col0 = cb + lane * G8, g = col0 / G8;
     float* part = g_hc8_part[pool];
-    constexpr int RPW = RBT / (DS_THREADS / 32);   // rows per warp
     // the weights first: their loads overlap the rows' staging
-    float wq[RPW][G8], sc[RPW];
-    int krow[RPW];
+    float wq[DS_RPW][G8], sc[DS_RPW];
+    int krow[DS_RPW];
     {
         float wn[G8];
         const float4* w4 = reinterpret_cast<const float4*>(p.w_norm + col0);
@@ -381,8 +377,8 @@ __device__ __forceinline__ void down_norm_tile(const Hc8Gr& p, int pool, int s, 
             wn[4 * j] = v.x; wn[4 * j + 1] = v.y; wn[4 * j + 2] = v.z; wn[4 * j + 3] = v.w;
         }
 #pragma unroll
-        for (int r = 0; r < RPW; ++r) {
-            krow[r] = rb * RBT + warp * RPW + r;
+        for (int r = 0; r < DS_RPW; ++r) {
+            krow[r] = rb * RB + warp * DS_RPW + r;
             const int k = min(krow[r], nrows - 1);
             const int8_t* q = k < p.lr ? p.qd + (size_t) k * D : p.qi + (size_t) (k - p.lr) * D;
             const uint16_t* sr = k < p.lr ? p.sd + (size_t) k * p.sd_row : p.si + (size_t) (k - p.lr) * p.si_row;
@@ -445,17 +441,17 @@ __device__ __forceinline__ void down_norm_tile(const Hc8Gr& p, int pool, int s, 
 #pragma unroll
     for (int t = 0; t < MT; ++t) {
         if (t < p.T) {
-            float d[RPW];
+            float d[DS_RPW];
 #pragma unroll
-            for (int r = 0; r < RPW; ++r) d[r] = 0.0f;
+            for (int r = 0; r < DS_RPW; ++r) d[r] = 0.0f;
 #pragma unroll
             for (int i = 0; i < G8; ++i) {
                 const float x = xs[t][i][lane];
 #pragma unroll
-                for (int r = 0; r < RPW; ++r) d[r] = fmaf(wq[r][i], x, d[r]);
+                for (int r = 0; r < DS_RPW; ++r) d[r] = fmaf(wq[r][i], x, d[r]);
             }
 #pragma unroll
-            for (int r = 0; r < RPW; ++r) {
+            for (int r = 0; r < DS_RPW; ++r) {
                 float v = sc[r] * d[r];
                 for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
                 if (lane == 0 && krow[r] < nrows) part[((size_t) s * nrows + krow[r]) * MT + t] = v;
@@ -465,7 +461,6 @@ __device__ __forceinline__ void down_norm_tile(const Hc8Gr& p, int pool, int s, 
 }
 
 // row block rb's rows once every slice's partials are in: each stream's rs applied as the slices add up, in order
-template <int RBT>
 __device__ __forceinline__ void down_norm_finish(const Hc8Gr& p, int pool, int rb, int S, DownSmem& sm) {
     float (&rs_sm)[MT][MAX_HC] = sm.rs_sm;
     const int nrows = p.lr + p.ninj;
@@ -480,8 +475,8 @@ __device__ __forceinline__ void down_norm_finish(const Hc8Gr& p, int pool, int r
         if (rb == 0) p.rs[t][c] = rs;
     }
     __syncthreads();
-    for (int e = threadIdx.x; e < RBT * p.T; e += blockDim.x) {
-        const int r = e / p.T, t = e - r * p.T, k = rb * RBT + r;
+    for (int e = threadIdx.x; e < RB * p.T; e += blockDim.x) {
+        const int r = e / p.T, t = e - r * p.T, k = rb * RB + r;
         if (k >= nrows) continue;
         float v = 0.0f;
         for (int s2 = 0; s2 < S; ++s2) v = fmaf(rs_sm[t][s2 / spc], __ldcg(part + ((size_t) s2 * nrows + k) * MT + t), v);
@@ -494,19 +489,18 @@ __device__ __forceinline__ void down_norm_finish(const Hc8Gr& p, int pool, int r
     }
 }
 
-template <int RBT>
 __global__ void __launch_bounds__(DS_THREADS) hc8_down_norm_kernel(Hc8Gr p, int pool) {
     __shared__ DownSmem sm;
     __shared__ bool last;
     const int rb = blockIdx.y, S = (int) gridDim.x;
-    down_norm_tile<RBT>(p, pool, blockIdx.x, rb, sm);
+    down_norm_tile(p, pool, blockIdx.x, rb, sm);
     __threadfence();
     __syncthreads();
     if (threadIdx.x == 0) last = atomicAdd(&g_hc8_cnt[pool][rb], 1u) == (unsigned) S - 1;
     __syncthreads();
     if (!last) return;
     __threadfence();
-    down_norm_finish<RBT>(p, pool, rb, S, sm);
+    down_norm_finish(p, pool, rb, S, sm);
     if (threadIdx.x == 0) g_hc8_cnt[pool][rb] = 0u;
 }
 
@@ -592,136 +586,6 @@ __global__ void __launch_bounds__(UP2_THREADS) hc8_up2_kernel(Hc8Gr p) {
     up2_cols<false>(p, blockIdx.x, slo);
 }
 
-// ---- The down-norm read and the up projection in one launch (--exp hc8_fused=1, cooperative; 2: a plain launch).
-// The two kernels above cost a kernel boundary each read: the up kernel starts only once the down
-// kernel's last block has left, then issues its weight loads.  Here the down blocks go on to the up columns after a
-// grid barrier, and each warp's first up column is loaded before the down tile, so its latency hides behind it.  A
-// column's arithmetic is up2_cols' (same operations, same order), and the down part is hc8_down_norm_kernel's, so the
-// values are bitwise those of the two kernels.  The barrier needs every block resident: hc8_fused_fits checks the
-// grid against the occupancy, and the cooperative launch guarantees it.
-__device__ unsigned g_hc8_arr[kPool];   // arrivals at the barrier (the last one resets it)
-__device__ unsigned g_hc8_gen[kPool];   // the barrier's generation (the last arrival advances it)
-
-// every block of the grid, past every block's writes: the last arrival resets the count and advances the generation
-__device__ __forceinline__ void hc8_grid_barrier(int pool, unsigned nblk) {
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        volatile unsigned* gen = &g_hc8_gen[pool];
-        const unsigned g0 = *gen;          // cannot move before this block arrives
-        __threadfence();                   // this block's writes before its arrival
-        if (atomicAdd(&g_hc8_arr[pool], 1u) == nblk - 1u) {
-            g_hc8_arr[pool] = 0u;
-            __threadfence();
-            atomicAdd(&g_hc8_gen[pool], 1u);
-        } else {
-            while (*gen == g0) __nanosleep(20);
-        }
-        __threadfence();                   // the other blocks' writes after the barrier
-    }
-    __syncthreads();
-}
-
-// up column d of the window, its weight words (a, b) and scale already loaded; the lo rows staged in slo.  up2_cols'
-// operations in up2_cols' order: R' (when up_apply), xn, the dot, sigmoid, the stream mean.
-__device__ __forceinline__ void up2_col(const Hc8Gr& p, int d, const uint4& a, const uint4& b, float sc,
-                                        const float (&slo)[MT][G8][9]) {
-    const int lane = threadIdx.x & 31, c = lane >> 3, j = lane & 7;
-    const size_t row = (size_t) c * p.n + d;
-    const uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-    float xn[MT];
-#pragma unroll
-    for (int t = 0; t < MT; ++t) xn[t] = 0.0f;
-    if (j == 0) {
-        const float hcf = (float) p.hc;
-#pragma unroll
-        for (int t = 0; t < MT; ++t) {
-            if (t < p.T) {
-                float v;
-                if (p.up_apply) {
-                    const float wgt = 2.0f / (1.0f + expf(-p.inj_prev[t][c] / hcf));
-                    v = fmaf(p.bo[t][d], wgt, p.R[t][row]);
-                    p.R_out[t][row] = v;
-                } else {
-                    v = src_of(p, t)[row];
-                }
-                xn[t] = v * p.w_norm[row] * __ldcg(&p.rs[t][c]);   // rs: another block's write
-            }
-        }
-    }
-#pragma unroll
-    for (int t = 0; t < MT; ++t) {
-        if (t < p.T) {
-            float part = 0.0f;
-#pragma unroll
-            for (int ch = 0; ch < G8 / 4; ++ch) {
-                float v = s8(w[ch], 0) * slo[t][4 * ch][j];
-                v = fmaf(s8(w[ch], 1), slo[t][4 * ch + 1][j], v);
-                v = fmaf(s8(w[ch], 2), slo[t][4 * ch + 2][j], v);
-                v = fmaf(s8(w[ch], 3), slo[t][4 * ch + 3][j], v);
-                part = fmaf(sc, v, part);
-            }
-            part += __shfl_xor_sync(0xffffffffu, part, 1);
-            part += __shfl_xor_sync(0xffffffffu, part, 2);
-            part += __shfl_xor_sync(0xffffffffu, part, 4);
-            float m = j == 0 ? xn[t] * (1.0f / (1.0f + expf(-part))) : 0.0f;
-            m += __shfl_xor_sync(0xffffffffu, m, 8);
-            m += __shfl_xor_sync(0xffffffffu, m, 16);
-            if (lane == 0) p.mixed[t][d] = m / (float) p.hc;
-        }
-    }
-}
-
-// the weight words and scale of up column d for this lane
-__device__ __forceinline__ void up2_col_load(const Hc8Gr& p, int d, uint4& a, uint4& b, float& sc) {
-    const int lane = threadIdx.x & 31, c = lane >> 3, j = lane & 7;
-    const size_t row = (size_t) c * p.n + d;
-    const int8_t* q = p.qu + row * UP2_LR + j * G8;
-    a = reinterpret_cast<const uint4*>(q)[0];
-    b = reinterpret_cast<const uint4*>(q)[1];
-    sc = f16f(p.su[row * p.su_row + j]);
-}
-
-template <int RBT>
-__global__ void __launch_bounds__(DS_THREADS) hc8_fused_kernel(Hc8Gr p, int pool) {
-    static_assert(DS_THREADS == UP2_THREADS, "the up phase stages one lo value a thread");
-    __shared__ DownSmem sm;
-    __shared__ float slo[MT][G8][9];
-    __shared__ bool last;
-    const int rb = blockIdx.y, S = (int) gridDim.x;
-    const unsigned nblk = gridDim.x * gridDim.y;
-    const int warp = threadIdx.x >> 5;
-    const int W = (int) nblk * (DS_THREADS / 32);                                  // warps in the grid
-    const int d0 = (int) (blockIdx.y * gridDim.x + blockIdx.x) * (DS_THREADS / 32) + warp;   // first up column
-    uint4 ua = {}, ub = {};
-    float usc = 0.0f;
-    if (d0 < p.n) up2_col_load(p, d0, ua, ub, usc);   // in flight through the down tile
-    // ---- the down read: hc8_down_norm_kernel's body
-    down_norm_tile<RBT>(p, pool, blockIdx.x, rb, sm);
-    __threadfence();
-    __syncthreads();
-    if (threadIdx.x == 0) last = atomicAdd(&g_hc8_cnt[pool][rb], 1u) == (unsigned) S - 1;
-    __syncthreads();
-    if (last) {
-        __threadfence();
-        down_norm_finish<RBT>(p, pool, rb, S, sm);
-        if (threadIdx.x == 0) g_hc8_cnt[pool][rb] = 0u;
-    }
-    // ---- every row block's lo, inject and rs are written
-    hc8_grid_barrier(pool, nblk);
-    {   // up2_stage, through L2 (the rows are other blocks' writes)
-        const int v = threadIdx.x;
-#pragma unroll
-        for (int t = 0; t < MT; ++t)
-            if (t < p.T) slo[t][v & 31][v >> 5] = __ldcg(&p.lo[t][v]);
-    }
-    __syncthreads();
-    for (int d = d0; d < p.n; d += W) {
-        if (d != d0) up2_col_load(p, d, ua, ub, usc);
-        up2_col(p, d, ua, ub, usc, slo);
-    }
-}
-
-
 // The issuing stream's slot of the split read's partials and counters (-1: every slot taken, the three kernels run).
 // Reads on one stream run in turn, so they share a slot.
 int split_slot(void* stream) {
@@ -734,63 +598,6 @@ int split_slot(void* stream) {
     const int k = (int) slots.size();
     slots.emplace(stream, k);
     return k;
-}
-
-// The down-norm split read's row block (--exp hc8_rb=8, 16 or 24; default 24) and whether its two kernels run
-// as one (--exp hc8_fused: 0 no, the default; 1 a cooperative launch; 2 a plain one).  A row's arithmetic does not
-// depend on the row block, so every setting gives the same bits.
-struct Hc8Split { int rb = 24; int fused = 0; };
-const Hc8Split& hc8_split_cfg() {
-    static const Hc8Split cfg = [] {
-        Hc8Split c;
-        const int rb = (int) basalt::core::exp_flag("hc8_rb", 24);
-        if (rb == 8 || rb == 16 || rb == 24) c.rb = rb;
-        else basalt::log::warn("basalt hc8", "--exp hc8_rb=%d: not 8, 16 or 24; 24 is used", rb);
-        const int fused = (int) basalt::core::exp_flag("hc8_fused", 0);
-        c.fused = fused == 1 || fused == 2 ? fused : 0;
-        if (c.rb != 24 || c.fused != 0)
-            basalt::log::info("basalt hc8", "split read: %d-row blocks, %s", c.rb,
-                              c.fused == 1 ? "down and up in one cooperative launch" : c.fused == 2 ? "down and up in one launch" : "two kernels");
-        return c;
-    }();
-    return cfg;
-}
-
-// whether a fused grid of `blocks` is resident at once on this device (the occupancy, once per row block)
-template <int RBT>
-bool hc8_fused_fits(int blocks) {
-    static int cap = -1;
-    if (cap < 0) {
-        int dev = 0, sms = 0, per_sm = 0;
-        cudaGetDevice(&dev);
-        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, hc8_fused_kernel<RBT>, DS_THREADS, 0) != cudaSuccess) per_sm = 0;
-        cap = per_sm * sms;
-        if (blocks > cap)
-            basalt::log::warn("basalt hc8", "the fused read's %d blocks are not resident at once (%d): two kernels run", blocks, cap);
-    }
-    return blocks <= cap;
-}
-
-// the down-norm read (R' formed on the fly) and the up projection, as two kernels or one
-template <int RBT>
-void hc8_split_read(const Hc8Gr& p, int pool, int D, int nrows, int fused, cudaStream_t st) {
-    const dim3 grid((unsigned) (D / SW), (unsigned) ((nrows + RBT - 1) / RBT));
-    if (fused != 0 && hc8_fused_fits<RBT>((int) (grid.x * grid.y))) {
-        cudaLaunchConfig_t cfg = {};
-        cfg.gridDim = grid;
-        cfg.blockDim = dim3(DS_THREADS);
-        cfg.stream = st;
-        cudaLaunchAttribute at[1];
-        at[0].id = cudaLaunchAttributeCooperative;
-        at[0].val.cooperative = 1;
-        cfg.attrs = fused == 1 ? at : nullptr;
-        cfg.numAttrs = fused == 1 ? 1 : 0;
-        (void) cudaLaunchKernelEx(&cfg, hc8_fused_kernel<RBT>, p, pool);   // its error: the caller's cudaGetLastError
-        return;
-    }
-    hc8_down_norm_kernel<RBT><<<grid, DS_THREADS, 0, st>>>(p, pool);
-    hc8_up2_kernel<<<(unsigned) ((p.n + UP2_THREADS / 32 - 1) / (UP2_THREADS / 32)), UP2_THREADS, 0, st>>>(p);
 }
 
 }  // namespace
@@ -852,23 +659,20 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
     const int pool = D % SW == 0 && D / SW <= kMaxSlices && nrows <= kMaxRows ? split_slot(stream) : -1;
     const dim3 dgrid((unsigned) (D / SW), (unsigned) ((nrows + RB - 1) / RB));
     const bool up2 = pool >= 0 && p.lr == UP2_LR && p.hc == 4;
-    if (up2 && n_embd % SW == 0) {   // the norm folded into the down read
+    if (up2 && n_embd % SW == 0) {
         p.up_apply = p.apply;
-        const Hc8Split& cfg = hc8_split_cfg();
-        if (cfg.rb == 8) hc8_split_read<8>(p, pool, (int) D, nrows, cfg.fused, st);
-        else if (cfg.rb == 16) hc8_split_read<16>(p, pool, (int) D, nrows, cfg.fused, st);
-        else hc8_split_read<24>(p, pool, (int) D, nrows, cfg.fused, st);
+        hc8_down_norm_kernel<<<dgrid, DS_THREADS, 0, st>>>(p, pool);
     } else {
         hc8_norm_kernel<<<dim3((unsigned) hc, (unsigned) n_tok), 256, 0, st>>>(p);
         if (pool >= 0)
             hc8_down_split_kernel<<<dgrid, DS_THREADS, 0, st>>>(p, pool);
         else
             hc8_down_kernel<<<(unsigned) ((nrows + DOWN_ROWS - 1) / DOWN_ROWS), DOWN_THREADS, 0, st>>>(p);
-        if (up2)
-            hc8_up2_kernel<<<(unsigned) ((n_embd + UP2_THREADS / 32 - 1) / (UP2_THREADS / 32)), UP2_THREADS, 0, st>>>(p);
-        else
-            hc8_up_kernel<<<(unsigned) ((n_embd + UP_THREADS / 32 - 1) / (UP_THREADS / 32)), UP_THREADS, 0, st>>>(p);
     }
+    if (up2)
+        hc8_up2_kernel<<<(unsigned) ((n_embd + UP2_THREADS / 32 - 1) / (UP2_THREADS / 32)), UP2_THREADS, 0, st>>>(p);
+    else
+        hc8_up_kernel<<<(unsigned) ((n_embd + UP_THREADS / 32 - 1) / (UP_THREADS / 32)), UP_THREADS, 0, st>>>(p);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "hc8_gr_read: %s", cudaGetErrorString(e));
