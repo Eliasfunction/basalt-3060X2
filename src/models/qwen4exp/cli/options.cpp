@@ -48,8 +48,7 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
         o.resident_headroom = 0;
         o.resident_default = true;
     }
-    if (o.fixed_memory) o.adapt_every = 0;   // no expert moves while serving
-    else if (!o.adapt_every_given && o.serve && !multi_gpu) o.adapt_every = 1;
+    if (!o.adapt_every_given && o.serve && !multi_gpu) o.adapt_every = 1;
     if (o.mmap_experts && !o.shared_expert_arena.empty()) {
         basalt::log::error("basalt generate", "--shared-expert-arena backs the resident arena and cannot be used with --mmap-experts");
         return 2;
