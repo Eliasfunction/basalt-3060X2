@@ -18,3 +18,9 @@ endforeach()
 set(BASALT_CUDA_ARCH_A "${BASALT_CUDA_CC}-real")
 add_compile_definitions(BASALT_CUDA_CC=${BASALT_CUDA_CC})
 message(STATUS "basalt: x86-64, AVX2 / AVX-512 CPU kernels; CUDA arch ${CMAKE_CUDA_ARCHITECTURES}")
+# SASS for sm_89 only: no PTX copy for a JIT on another card (the cache entry may say 89; the targets take this one)
+set(CMAKE_CUDA_ARCHITECTURES 89-real)
+# every host function and datum in its own section, so the link drops what nothing reaches
+add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-ffunction-sections> $<$<COMPILE_LANGUAGE:C,CXX>:-fdata-sections>
+                    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffunction-sections,-fdata-sections>)
+add_link_options(-Wl,--gc-sections)
