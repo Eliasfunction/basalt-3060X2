@@ -72,14 +72,6 @@ __device__ __forceinline__ void e2m1x8_to_f16x2_scaled(unsigned w, unsigned sc_h
 // c += A (16 tokens x 64 values, E2M1 with a UE4M3 scale per 16) * B (64 x 8 weight rows, same format)
 __device__ __forceinline__ void mma_fp4(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                         unsigned sfb) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-    constexpr unsigned short kId = 0;
-    asm volatile("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "h"(kId), "h"(kId),
-                   "r"(sfb), "h"(kId), "h"(kId));
-#else
     const int lane = threadIdx.x & 31, group = lane >> 2, tig = lane & 3;
     const unsigned sfa0_w = __shfl_sync(0xffffffffu, sfa, (group << 2) | 0);
     const unsigned sfa1_w = __shfl_sync(0xffffffffu, sfa, (group << 2) | 1);
@@ -105,7 +97,6 @@ __device__ __forceinline__ void mma_fp4(float* c, const unsigned* a, unsigned b0
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a2d[2]), "r"(a3d[2]), "r"(a2d[3]), "r"(a3d[3]), "r"(b1d[2]), "r"(b1d[3]));
-#endif
 }
 
 __device__ __forceinline__ void cp_async8(void* dst, const void* src) {
@@ -200,12 +191,7 @@ __device__ __forceinline__ void e2m1_block(const float* x, float inv, uint32_t* 
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         unsigned short c;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-        asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
-            : "=h"(c) : "f"(x[j] * inv), "f"(x[j + 8] * inv));
-#else
         c = (unsigned short) (f32_to_e2m1_rn(x[j] * inv) | (f32_to_e2m1_rn(x[j + 8] * inv) << 4));
-#endif
         w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
     }
 }
@@ -327,12 +313,7 @@ __global__ void quantize_kernel(const float* __restrict__ x, const int32_t* __re
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 unsigned short c;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-                asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
-                    : "=h"(c) : "f"(v[j]), "f"(v[j + 8]));
-#else
                 c = (unsigned short) (f32_to_e2m1_rn(v[j]) | (f32_to_e2m1_rn(v[j + 8]) << 4));
-#endif
                 w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
             }
         }

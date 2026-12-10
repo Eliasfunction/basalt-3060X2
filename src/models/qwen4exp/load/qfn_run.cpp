@@ -227,7 +227,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         basalt::log::error("basalt generate", "this CPU (%s) does not support %s, which this engine's "
                              "CPU expert kernels need",
                      basalt::kernels::cpu::cpu_name().c_str(),
-                     basalt::platform::kArm64 ? "NEON with the Armv8.2 dot product" : "AVX2 with FMA and F16C");
+                     "AVX2 with FMA and F16C");
         return 2;
     }
 

@@ -9,7 +9,6 @@
 
 namespace basalt::kernels::cpu {
 
-#if defined(__x86_64__) || defined(_M_X64)
 
 /// Whether a layer's geometry fits these kernels (rows a multiple of 64 values, at most 16384).
 bool mxfp4_256_fits(int n_embd, int n_ff) noexcept;
@@ -32,19 +31,5 @@ void mxfp4_256_down_rows_base(const uint8_t* w, size_t row_bytes, int n, const v
 void mxfp4_256_down_rows_vnni(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                               float* const* out, int r0, int r1);
 
-#else
-
-inline bool mxfp4_256_fits(int, int) noexcept { return false; }
-inline void mxfp4_256_gu_rows(const uint8_t*, size_t, size_t, int, const SwiGlu&, const void* const*, int, float* const*,
-                              int, int) {}
-inline void mxfp4_256_down_rows(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
-inline void mxfp4_256_gu_rows_base(const uint8_t*, size_t, size_t, int, const SwiGlu&, const void* const*, int,
-                                   float* const*, int, int) {}
-inline void mxfp4_256_gu_rows_vnni(const uint8_t*, size_t, size_t, int, const SwiGlu&, const void* const*, int,
-                                   float* const*, int, int) {}
-inline void mxfp4_256_down_rows_base(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
-inline void mxfp4_256_down_rows_vnni(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
-
-#endif
 
 }  // namespace basalt::kernels::cpu

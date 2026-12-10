@@ -7,9 +7,6 @@
 
 #include <string>
 
-#ifndef BASALT_CUDA_CC
-#define BASALT_CUDA_CC 120
-#endif
 
 namespace basalt::core {
 

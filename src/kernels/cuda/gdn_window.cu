@@ -201,13 +201,8 @@ __device__ __forceinline__ void rec_sync() {
 
 // Below sm_90 (a peer-tier build for an older card) the cluster machinery does not exist: only the SPLIT
 // instantiation is compiled there, where `cluster` is always null, so its type degenerates to void*.
-#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900) || (defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 90)
 #define DM_REC_NO_CLUSTERS 1
 using DmRecClusterPtr = void*;
-#else
-#define DM_REC_NO_CLUSTERS 0
-using DmRecClusterPtr = cg::cluster_group*;
-#endif
 
 // One block of a head's cluster.  `head` = the launch's value head (head_map), `rank` = its column group.  SPLIT: no cluster and no z; the
 // head's raw output goes to a.o for dec_gdn_rec_norm.  GIN (with SPLIT): the gates come computed, alpha of token t at

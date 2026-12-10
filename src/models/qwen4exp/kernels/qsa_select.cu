@@ -745,11 +745,7 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_rg_kernel(const
 constexpr int CL_N = 8;        // CTAs per query (the portable cluster size)
 constexpr int CL_T = 1024;     // threads per CTA
 constexpr int CL_MAXQ = 16;    // larger calls (prefill sub-batches) fill the GPU with one CTA per query already
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-#define SEL_CLUSTER 1
-#else
 #define SEL_CLUSTER 0   // an older target's code is a trap; qsa_block_topk_cluster never launches it there
-#endif
 
 #if SEL_CLUSTER
 __device__ __forceinline__ void cl_arrive() { asm volatile("barrier.cluster.arrive.release.aligned;\n" ::: "memory"); }

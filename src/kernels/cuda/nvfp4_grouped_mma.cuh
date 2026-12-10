@@ -48,23 +48,6 @@ template<int K> constexpr int kMxSteps = (K / 32 + 7) / 8;
 template<int TY, int K, bool GU, int CT>
 constexpr size_t kNvSmemBytes = (size_t) kNvStages<GU> * kNvTileBytes<TY, K> + (size_t) 8 * CT * kNvSubRows * 9 * 4;
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-__device__ __forceinline__ unsigned gu_su(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
-__device__ __forceinline__ void gu_mb_wait(unsigned long long* b, unsigned phase) {
-    asm volatile("{\n.reg .pred d;\nw_%=:\nmbarrier.try_wait.parity.shared::cta.b64 d, [%0], %1, %2;\n@d bra e_%=;\nbra w_%=;\ne_%=:\n}\n"
-                 ::"r"(gu_su(b)), "r"(phase), "r"(0x989680u) : "memory");
-}
-// thread 0: `bytes` from `src` into `dst`, completing on `bar`
-__device__ __forceinline__ void tile_load(uint8_t* dst, unsigned long long* bar, const uint8_t* src, unsigned bytes) {
-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(gu_su(bar)), "r"(bytes) : "memory");
-    asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
-                 ::"r"(gu_su(dst)), "l"(src), "r"(bytes), "r"(gu_su(bar)) : "memory");
-}
-// thread 0: `bytes` from `src` into L2
-__device__ __forceinline__ void tile_prefetch(const uint8_t* src, unsigned bytes) {
-    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"(bytes) : "memory");
-}
-#endif
 
 // A thread's activations for a chunk of up to 8 CT entries: per column tile ct and step j, the word of entry 8 ct + g it
 // gives the B fragment and the scales of entries 8 ct + 2 t and + 1 (0 past the chunk).
@@ -100,29 +83,7 @@ __device__ __forceinline__ void nv_cols_load(NvCols<K, CT>& x, const block_q8_1*
 template<int K, int CU, int CT>
 __device__ __forceinline__ void nv_tile_mma(const uint8_t* wra, const uint8_t* wrb, const NvCols<K, CT>& x, int wp, int t,
                                             float (&acc)[CT][4][4]) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-#pragma unroll
-    for (int j = 0; j < kNvSteps<K>; ++j) {
-        const int s = j & 3, kk = wp + 8 * j;
-        const int kbx = kk >> 2, iqs = kk & 3;
-        const block_nvfp4* ba = (const block_nvfp4*) wra + kbx;
-        const block_nvfp4* bb = (const block_nvfp4*) wrb + kbx;
-        const uint32_t a0 = nvfp4_frag_s8(ba, iqs, t), a1 = nvfp4_frag_s8(bb, iqs, t);
-        const float d4a = nvfp4_scale_dev(ba->d[iqs]), d4b = nvfp4_scale_dev(bb->d[iqs]);
-#pragma unroll
-        for (int ct = 0; ct < CU; ++ct) {
-            const float d8_0 = x.d0[ct][j], d8_1 = x.d1[ct][j];
-            int si[4];
-            mma_s8_k16(si, a0, a1, x.b[ct][j]);
-            acc[ct][s][0] += d8_0 * d4a * (float) si[0];
-            acc[ct][s][1] += d8_1 * d4a * (float) si[1];
-            acc[ct][s][2] += d8_0 * d4b * (float) si[2];
-            acc[ct][s][3] += d8_1 * d4b * (float) si[3];
-        }
-    }
-#else
     (void) wra; (void) wrb; (void) x; (void) wp; (void) t; (void) acc;
-#endif
 }
 
 // MXFP8 and NVFP4 down: a thread's activations for a chunk of up to 8 CT entries, as f16 (an int8 is exact in f16), for
@@ -206,61 +167,7 @@ __device__ __forceinline__ uint32_t ue4m3_half2(uint32_t x) {
 template<int TY, int K, int CU, int CT>
 __device__ __forceinline__ void mx_tile_mma(const uint8_t* wra, const uint8_t* wrb, const MxCols<K, CT>& x, int wp, int t,
                                             float (&acc)[CT][4][4]) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-#pragma unroll
-    for (int j = 0; j < kMxSteps<K>; ++j) {
-        const int u = wp + 8 * j;
-        if ((K / 32) % 8 != 0 && u >= K / 32) break;   // warp-uniform: the warps past K's last block
-        const int s = j & 3;
-        uint32_t a0[4], a1[4];
-        float dwa = 1.0f, dwb = 1.0f;
-        if constexpr (TY == 40) {   // block u >> 1, sub-blocks 2 (u & 1) and the next: bytes 2 t, 2 t + 1 of each
-            const uint8_t* ba = wra + (u >> 1) * 36;
-            const uint8_t* bb = wrb + (u >> 1) * 36;
-            const int s0 = 2 * (u & 1);
-            const auto frag = [&](uint32_t (&a)[4], int sb) {
-                const uint32_t ca = *reinterpret_cast<const uint16_t*>(ba + 4 + 8 * sb + 2 * t);
-                const uint32_t cb = *reinterpret_cast<const uint16_t*>(bb + 4 + 8 * sb + 2 * t);
-                const uint32_t ha = ue4m3_half2(ba[sb]), hb = ue4m3_half2(bb[sb]);
-                const auto mul = [](uint32_t v, uint32_t sc) {
-                    const __half2 r = __hmul2(*reinterpret_cast<const __half2*>(&v), *reinterpret_cast<const __half2*>(&sc));
-                    return *reinterpret_cast<const uint32_t*>(&r);
-                };
-                // low nibbles: values 2 t, 2 t + 1; high: 2 t + 8, 2 t + 9
-                a[0] = mul(e2m1x2_half2((ca & 0x0Fu) | ((ca >> 4) & 0xF0u)), ha);
-                a[1] = mul(e2m1x2_half2((cb & 0x0Fu) | ((cb >> 4) & 0xF0u)), hb);
-                a[2] = mul(e2m1x2_half2(((ca >> 4) & 0x0Fu) | ((ca >> 8) & 0xF0u)), ha);
-                a[3] = mul(e2m1x2_half2(((cb >> 4) & 0x0Fu) | ((cb >> 8) & 0xF0u)), hb);
-            };
-            frag(a0, s0);
-            frag(a1, s0 + 1);
-        } else {
-            const uint8_t* ba = wra + (u >> 2) * 132;
-            const uint8_t* bb = wrb + (u >> 2) * 132;
-            const uint8_t* qa = ba + 4 + 32 * (u & 3) + 4 * t;
-            const uint8_t* qb = bb + 4 + 32 * (u & 3) + 4 * t;
-            const uint32_t wa0 = *reinterpret_cast<const uint32_t*>(qa), wa1 = *reinterpret_cast<const uint32_t*>(qa + 16);
-            const uint32_t wb0 = *reinterpret_cast<const uint32_t*>(qb), wb1 = *reinterpret_cast<const uint32_t*>(qb + 16);
-            a0[0] = e4m3x2_half2(wa0); a0[1] = e4m3x2_half2(wb0); a0[2] = e4m3x2_half2(wa0 >> 16); a0[3] = e4m3x2_half2(wb0 >> 16);
-            a1[0] = e4m3x2_half2(wa1); a1[1] = e4m3x2_half2(wb1); a1[2] = e4m3x2_half2(wa1 >> 16); a1[3] = e4m3x2_half2(wb1 >> 16);
-            dwa = ue8m0_scale_dev(ba[u & 3]);
-            dwb = ue8m0_scale_dev(bb[u & 3]);
-        }
-        constexpr float kZero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
-        for (int ct = 0; ct < CU; ++ct) {
-            float c[4];
-            mma_f16_k16(c, a0, x.b[ct][j][0], x.b[ct][j][1], kZero);
-            mma_f16_k16(c, a1, x.b[ct][j][2], x.b[ct][j][3], c);
-            acc[ct][s][0] = __fmaf_rn(__fmul_rn(x.d0[ct][j], dwa), c[0], acc[ct][s][0]);
-            acc[ct][s][1] = __fmaf_rn(__fmul_rn(x.d1[ct][j], dwa), c[1], acc[ct][s][1]);
-            acc[ct][s][2] = __fmaf_rn(__fmul_rn(x.d0[ct][j], dwb), c[2], acc[ct][s][2]);
-            acc[ct][s][3] = __fmaf_rn(__fmul_rn(x.d1[ct][j], dwb), c[3], acc[ct][s][3]);
-        }
-    }
-#else
     (void) wra; (void) wrb; (void) x; (void) wp; (void) t; (void) acc;
-#endif
 }
 
 // A call's groups at most (the stage's prefix of their chunks sits in shared memory)
@@ -281,134 +188,9 @@ __device__ __forceinline__ void expert_stream_stage(int block, int blocks, int t
                                                    NativeExpertLayout L,
                                                    float* __restrict__ out0,
                                                    float* __restrict__ out1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    constexpr int RB = kNvRowBytes<TY, K>, TB = kNvTileBytes<TY, K>, NS = kNvStages<GU>;
-    if constexpr (!DEP) pdl_launch_dependents();
-    constexpr int C = 8 * CT;
-    __shared__ int s_pre[kNvMaxGroups + 1];   // the work items before each group: nx a chunk of C entries
-    __shared__ int s_wsum[8];
-    __shared__ __align__(8) unsigned long long bar[NS];
-    const int ng = *n_groups;
-    const int nx = (GU ? 2 * (int) L.n_ff : (int) L.n_embd) / kNvSubRows;
-    const int wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
-    {   // the exclusive prefix of the groups' items, one group a thread
-        int v = tid < ng ? (grp_start[tid + 1] - grp_start[tid] + C - 1) / C * nx : 0;
-#pragma unroll
-        for (int o = 1; o < 32; o <<= 1) {
-            const int u = __shfl_up_sync(0xffffffffu, v, o);
-            if (lane >= o) v += u;
-        }
-        if (lane == 31) s_wsum[wp] = v;
-        __syncthreads();
-        int before = 0;
-        for (int w = 0; w < wp; ++w) before += s_wsum[w];
-        if (tid < ng) s_pre[tid + 1] = before + v;
-        if (tid == 0) s_pre[0] = 0;
-        __syncthreads();
-    }
-    const int total = s_pre[ng];
-    const int per = (total + blocks - 1) / blocks;
-    const int i0 = block * per, i1 = min(total, i0 + per);
-    float* s_part = reinterpret_cast<float*>(smem + NS * TB);
-    // item i: its group (searched on from `gi`), the chunk's first entry and the tile's first row
-    const auto locate = [&](int i, int& gi, int& e, int& row0) {
-        while (i >= s_pre[gi + 1]) ++gi;
-        const int u = i - s_pre[gi], c = u / nx;
-        e = grp_start[gi] + c * C;
-        row0 = (u - c * nx) * kNvSubRows;
-    };
-    const auto src = [&](int gi, int row0) {
-        const uint8_t* blob = (const uint8_t*) grp_ptr[gi];
-        if constexpr (GU) {
-            const bool is_up = row0 >= (int) L.n_ff;
-            return blob + (is_up ? L.up_off : 0) + (size_t) (is_up ? row0 - (int) L.n_ff : row0) * L.gu_row;
-        } else {
-            return blob + L.down_off + (size_t) row0 * L.d_row;
-        }
-    };
-    int ahead_g = 0;   // the search position of the items requested ahead
-    const auto request = [&](int i, int slot) {   // thread 0: item i's tile into `slot`, the one after it into L2
-        int e_a, r_a;
-        locate(i, ahead_g, e_a, r_a);
-        tile_load(smem + slot * TB, &bar[slot], src(ahead_g, r_a), (unsigned) TB);
-        if (i + 1 < i1) {
-            int gj = ahead_g;
-            locate(i + 1, gj, e_a, r_a);
-            tile_prefetch(src(gj, r_a), (unsigned) TB);
-        }
-    };
-    if (tid == 0 && i0 < i1) {
-        for (int j = 0; j < NS; ++j) asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(gu_su(&bar[j])) : "memory");
-        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
-        for (int j = 0; j < NS && i0 + j < i1; ++j) request(i0 + j, j);
-    }
-    if constexpr (DEP) {
-        pdl_wait();
-        pdl_launch_dependents();
-    }
-    if (i0 >= i1) return;
-    __syncthreads();   // the barriers' init seen
-    constexpr bool kInt8 = TY == 40 && GU;   // NVFP4 gate/up: v1's exact sub-block dots
-    std::conditional_t<kInt8, NvCols<K, CT>, MxCols<K, CT>> x;
-    int held_e = -1, gi = 0;
-    for (int i = i0, k = 0; i < i1; ++i, ++k) {
-        int e, row0;
-        locate(i, gi, e, row0);
-        const bool is_up = GU && row0 >= (int) L.n_ff;
-        const int r0 = is_up ? row0 - (int) L.n_ff : row0;
-        float* dst = is_up ? out1 : out0;
-        const float sc = TY == 40 ? nvfp4_tail((const void*) grp_ptr[gi], L)[GU ? (is_up ? 1 : 0) : 2] : 1.0f;
-        const int ne = min(C, grp_start[gi + 1] - e);
-        if (held_e != e) {   // entries are each one group's, so the first entry names the chunk
-            if constexpr (kInt8) nv_cols_load<K, GU, CT>(x, xq, ent, e, ne, wp, g, t);
-            else mx_cols_load<TY, K, GU, CT>(x, xq, ent, e, ne, wp, g, t);
-            held_e = e;
-        }
-        uint8_t* tile = smem + (k % NS) * TB;
-        const uint8_t* wra = tile + (size_t) g * RB;
-        const uint8_t* wrb = wra + 8 * RB;
-        gu_mb_wait(&bar[k % NS], (unsigned) (k / NS) & 1u);
-        float acc[CT][4][4] = {};
-        if constexpr (kInt8) {
-            if (CT == 1 || ne <= 8) nv_tile_mma<K, 1, CT>(wra, wrb, x, wp, t, acc);
-            else nv_tile_mma<K, CT, CT>(wra, wrb, x, wp, t, acc);
-        } else {
-            if (CT == 1 || ne <= 8) mx_tile_mma<TY, K, 1, CT>(wra, wrb, x, wp, t, acc);
-            else mx_tile_mma<TY, K, CT, CT>(wra, wrb, x, wp, t, acc);
-        }
-#pragma unroll
-        for (int ct = 0; ct < CT; ++ct) {
-            if (8 * ct >= ne) break;
-#pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                const int col = 8 * ct + 2 * t + (q & 1);
-                if (col < ne) {
-                    const int row = 8 * (q >> 1) + g;
-                    const float u0 = __fadd_rn(acc[ct][0][q], acc[ct][2][q]);
-                    const float u1 = __fadd_rn(acc[ct][1][q], acc[ct][3][q]);
-                    s_part[(col * kNvSubRows + row) * 9 + wp] = __fadd_rn(u0, u1);
-                }
-            }
-        }
-        __syncthreads();   // the sums are in, and every warp is done with the tile
-        if (tid == 0 && i + NS < i1) request(i + NS, k % NS);   // the tile's slot takes the item NS on
-        for (int idx = tid; idx < ne * kNvSubRows; idx += 256) {
-            const int row = idx & (kNvSubRows - 1), col = idx / kNvSubRows;
-            const float* p = s_part + (col * kNvSubRows + row) * 9;
-            const float r4_0 = __fadd_rn(p[0], p[4]), r4_1 = __fadd_rn(p[1], p[5]);
-            const float r4_2 = __fadd_rn(p[2], p[6]), r4_3 = __fadd_rn(p[3], p[7]);
-            const float r2_0 = __fadd_rn(r4_0, r4_2), r2_1 = __fadd_rn(r4_1, r4_3);
-            const float v = TY == 40 ? __fmul_rn(__fadd_rn(r2_0, r2_1), sc) : __fadd_rn(r2_0, r2_1);
-            if constexpr (GU) dst[(size_t) (e + col) * L.n_ff + r0 + row] = v;
-            else dst[(size_t) ent[e + col] * L.n_embd + r0 + row] = v;
-        }
-        __syncthreads();   // the sums are read before the next ones
-    }
-#else
     (void) block; (void) blocks; (void) tid; (void) smem; (void) grp_ptr; (void) grp_start; (void) n_groups; (void) ent;
     (void) xq; (void) L; (void) out0; (void) out1;
     __trap();
-#endif
 }
 
 }  // namespace

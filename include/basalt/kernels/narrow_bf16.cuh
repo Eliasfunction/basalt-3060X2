@@ -7,12 +7,7 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && defined(__CUDACC_VER_MAJOR__) && \
-    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
-#define BASALT_CVT_BF16X2_NARROW 1
-#else
-#define BASALT_CVT_BF16X2_NARROW 0
-#endif
+#define BASALT_CVT_BF16X2_NARROW 0   // the narrow cvt is sm_100+ only
 
 namespace basalt::kernels {
 
@@ -40,11 +35,6 @@ __device__ __forceinline__ uint16_t e2m1_to_f16_bits(unsigned code) {
 
 /// Multiply two packed bf16x2 values (hardware mul.rn.bf16x2 on sm_90+, f32 fallback on sm_86/sm_89).
 __device__ __forceinline__ unsigned mul_bf16x2(unsigned a, unsigned b) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    unsigned h;
-    asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(h) : "r"(a), "r"(b));
-    return h;
-#else
     const float a0 = __uint_as_float((a & 0xFFFFu) << 16);
     const float a1 = __uint_as_float(a & 0xFFFF0000u);
     const float b0 = __uint_as_float((b & 0xFFFFu) << 16);
@@ -52,7 +42,6 @@ __device__ __forceinline__ unsigned mul_bf16x2(unsigned a, unsigned b) {
     unsigned h;
     asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(h) : "f"(a1 * b1), "f"(a0 * b0));
     return h;
-#endif
 }
 
 /// two E4M3 bytes (the low 16 bits of x, the low byte the lower half) as bf16x2 through f16x2
@@ -71,24 +60,11 @@ __device__ __forceinline__ unsigned e4m3x2_bf16x2_via_f16(unsigned x) {
 /// the four bytes of w, each two E2M1 codes (the low nibble the lower half), as bf16x2 through f16x2
 __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[4]) {
     unsigned f[4];
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-    asm("{\n"
-        ".reg .b8 b0, b1, b2, b3;\n"
-        "mov.b32 {b0, b1, b2, b3}, %4;\n"
-        "cvt.rn.f16x2.e2m1x2 %0, b0;\n"
-        "cvt.rn.f16x2.e2m1x2 %1, b1;\n"
-        "cvt.rn.f16x2.e2m1x2 %2, b2;\n"
-        "cvt.rn.f16x2.e2m1x2 %3, b3;\n"
-        "}\n"
-        : "=r"(f[0]), "=r"(f[1]), "=r"(f[2]), "=r"(f[3])
-        : "r"(w));
-#else
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const unsigned b = (w >> (8 * i)) & 0xFFu;
         f[i] = (unsigned) e2m1_to_f16_bits(b & 0xFu) | ((unsigned) e2m1_to_f16_bits(b >> 4) << 16);
     }
-#endif
 #pragma unroll
     for (int i = 0; i < 4; ++i) h[i] = f16x2_bf16x2(f[i]);
 }

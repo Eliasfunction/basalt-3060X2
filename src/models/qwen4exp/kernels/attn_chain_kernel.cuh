@@ -84,9 +84,6 @@ __device__ __forceinline__ void barn(int id, int n) { asm volatile("bar.sync %0,
 // thread / block index read opaquely: values derived from them are recomputed per phase instead of being hoisted
 // out of the layer loop (and spilled: a local-memory reload after an acquire is an L2 round trip)
 __device__ __forceinline__ void pfence() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-#endif
 }
 __device__ __forceinline__ void spin_ge(const unsigned* c, unsigned target) {
     if (ldacq(c) < target) {
@@ -96,22 +93,12 @@ __device__ __forceinline__ void spin_ge(const unsigned* c, unsigned target) {
     }
 }
 __device__ __forceinline__ void hop_copy(const unsigned* ctr, unsigned target, void* dst, const void* src, unsigned bytes, uint64_t* bar) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    spin_ge(ctr, target);
-    asm volatile("fence.proxy.async.global;" ::: "memory");
-    pfence();
-    mbar_expect_tx(bar, bytes);
-    bulk_g2s(dst, src, bytes, bar);
-#endif
 }
 __device__ __forceinline__ void pf_l2(const void* p, size_t n) {   // n multiple of 16
     const char* c = (const char*) p;
 #pragma unroll 1
     for (size_t o = 0; o < n; o += 32768) {
         const unsigned sz = (unsigned) (n - o < 32768 ? n - o : 32768);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-        asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(c + o), "r"(sz) : "memory");
-#endif
     }
 }
 
@@ -144,59 +131,6 @@ __device__ __forceinline__ void bulk_w2s(void* dst, const void* src, unsigned by
                  ::"r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(bar)), "l"(pol) : "memory");
 #endif
 }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-__device__ __forceinline__ unsigned ldca32(const void* p) { unsigned v; asm volatile("ld.global.ca.u32 %0,[%1];" : "=r"(v) : "l"(p)); return v; }
-__device__ __forceinline__ unsigned short ldca16(const void* p) { unsigned short v; asm volatile("ld.global.ca.u16 %0,[%1];" : "=h"(v) : "l"(p)); return v; }
-// pair_xfrag with L1-cached loads (L1 invalidated by the acquire): the replicas are written in this kernel (the nc path is only for kernel-constant data)
-__device__ __forceinline__ void pair_xfrag_cg(XFrag& xf, int c, int hb, int g, int t, const uint8_t* x, int nb32, int ncols) {
-#pragma unroll
-    for (int k4 = 0; k4 < 4; ++k4) {
-        const int k = 16 * c + 4 * hb + k4;
-        xf.b0[k4] = xf.b1[k4] = 0;
-        if (g < ncols) {
-            const uint8_t* xb = x + ((size_t) g * nb32 + k) * kQ81;
-            xf.b0[k4] = ldca32(reinterpret_cast<const unsigned int*>(xb + 4) + t);
-            xf.b1[k4] = ldca32(reinterpret_cast<const unsigned int*>(xb + 20) + t);
-        }
-#pragma unroll
-        for (int e = 0; e < 2; ++e) {
-            const int col = 2 * t + e;
-            unsigned short h = 0;
-            if (col < ncols) h = ldca16((x + ((size_t) col * nb32 + k) * kQ81));
-            xf.d8[k4][e] = col < ncols ? __half2float(__ushort_as_half(h)) : 0.0f;
-        }
-    }
-}
-__device__ __forceinline__ float4 ldca128(const void* p) { float4 v; asm volatile("ld.global.ca.v4.f32 {%0,%1,%2,%3},[%4];" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p)); return v; }
-// ab_one with the row from global (kernel-constant: nc) and x from L1-cached loads (x is written in this kernel)
-__device__ __forceinline__ float ab_one_g(const DecRecArgs& a, int head, bool is_beta, int t, int lane) {
-    const float4* xt = reinterpret_cast<const float4*>(a.x + (size_t) t * a.n_embd);
-    const uint4* w_g = reinterpret_cast<const uint4*>((is_beta ? a.w_beta : a.w_alpha) + (size_t) head * a.n_embd);
-    float4 xa[NJ], xb[NJ];
-    uint4 wv[NJ];
-#pragma unroll
-    for (int q = 0; q < NJ; ++q) {
-        const int j = lane + 32 * q;
-        xa[q] = ldca128(xt + 2 * j);
-        xb[q] = ldca128(xt + 2 * j + 1);
-        wv[q] = __ldg(w_g + j);
-    }
-    float v = 0.0f;
-#pragma unroll
-    for (int q = 0; q < NJ; ++q) {
-        const uint4 w = wv[q];
-        v = fmaf(__uint_as_float(w.x << 16), xa[q].x, v); v = fmaf(__uint_as_float(w.x & 0xffff0000u), xa[q].y, v);
-        v = fmaf(__uint_as_float(w.y << 16), xa[q].z, v); v = fmaf(__uint_as_float(w.y & 0xffff0000u), xa[q].w, v);
-        v = fmaf(__uint_as_float(w.z << 16), xb[q].x, v); v = fmaf(__uint_as_float(w.z & 0xffff0000u), xb[q].y, v);
-        v = fmaf(__uint_as_float(w.w << 16), xb[q].z, v); v = fmaf(__uint_as_float(w.w & 0xffff0000u), xb[q].w, v);
-    }
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-    if (is_beta) return 1.0f / (1.0f + __expf(-v));
-    const float u = v + a.dt[head];
-    const float sp = u > 20.0f ? u : log1pf(__expf(u));
-    return sp * a.ssm_a[head];
-}
-#endif
 // dec_gdn_rec's conv_silu with its contraction spelled out (fma(v0, w0, v1*w1), then + v2*w2, + x*w3)
 template <int N>
 __device__ __forceinline__ float conv_silu_x(const float (&hist)[3], const float (&w)[4], const float (&xv)[N], int t) {

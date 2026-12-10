@@ -204,10 +204,6 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
                 float swiglu_limit, int up_type) {
     if (up_type < 0) up_type = gu_type;
     if (exl3_supported(gu_type) || exl3_supported(d_type)) {
-        if constexpr (platform::kArm64) {
-            err = "native experts: EXL3 experts need an x86-64 build (no NEON kernels)";
-            return false;
-        }
         if (!exl3_supported(gu_type) || !exl3_supported(d_type) || up_type != gu_type) {
             err = "native experts: an EXL3 layer needs EXL3 gate, up and down of one gate/up type";
             return false;
@@ -337,10 +333,6 @@ size_t native_act_stride() {
 namespace {
 
 void quantize_act(int act_type, const float* x, void* dst, int64_t n) {
-    if constexpr (platform::kArm64) {   // every activation format through the NEON build's quantizer
-        traits(act_type)->from_float(x, dst, n);
-        return;
-    }
     static const bool avx512 = cpu_avx512_ok();
     if (act_type == GGML_TYPE_Q8_K) {   // ggml's reference quantizer is scalar
         if (avx512) {

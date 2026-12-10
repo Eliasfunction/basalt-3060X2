@@ -13,12 +13,6 @@
 #include <fstream>
 #include <string>
 
-#if defined(_WIN32)
-#include "basalt/platform/win.hpp"
-#include <fcntl.h>   // _O_BINARY
-#include <io.h>      // _fileno, _setmode
-#include <psapi.h>   // K32GetProcessMemoryInfo
-#else
 #include <fcntl.h>
 #include <spawn.h>
 #include <sys/stat.h>
@@ -26,70 +20,11 @@
 #include <sys/wait.h>
 #include <unistd.h>
 extern "C" { extern char** environ; }
-#endif
 
 namespace basalt::platform {
 
 std::optional<std::string> capture_output(const std::vector<std::string>& argv, bool include_stderr) {
     if (argv.empty()) return std::nullopt;
-#if defined(_WIN32)
-    // Start the program directly with CreateProcessW rather than cmd.exe (_popen), so UTF-8 paths and shell
-    // metacharacters (&, |, <, >, ^, %) pass literally without shell interpretation.
-    std::string cmd;
-    for (const std::string& a : argv) {
-        if (!cmd.empty()) cmd += ' ';
-        cmd += quote_arg(a);
-    }
-    const std::wstring wcmd = to_wide(cmd);
-    std::vector<wchar_t> line(wcmd.begin(), wcmd.end());
-    line.push_back(L'\0');
-
-    SECURITY_ATTRIBUTES sa{};
-    sa.nLength = sizeof sa;
-    sa.bInheritHandle = TRUE;
-    HANDLE rd = nullptr, wr = nullptr;
-    if (!CreatePipe(&rd, &wr, &sa, 0)) return std::nullopt;
-    (void) SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
-                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (nul == INVALID_HANDLE_VALUE) {
-        CloseHandle(rd);
-        CloseHandle(wr);
-        return std::nullopt;
-    }
-
-    STARTUPINFOW si{};
-    si.cb = sizeof si;
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = nul;
-    si.hStdOutput = wr;
-    si.hStdError = include_stderr ? wr : nul;
-    PROCESS_INFORMATION pi{};
-    const BOOL ok = CreateProcessW(nullptr, line.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi);
-    CloseHandle(wr);
-    CloseHandle(nul);
-    if (!ok) {
-        CloseHandle(rd);
-        return std::nullopt;
-    }
-    CloseHandle(pi.hThread);
-
-    std::string raw;
-    char buf[4096];
-    for (DWORD got = 0; ReadFile(rd, buf, (DWORD) sizeof buf, &got, nullptr) && got > 0;) raw.append(buf, got);
-    CloseHandle(rd);
-    (void) WaitForSingleObject(pi.hProcess, INFINITE);
-    CloseHandle(pi.hProcess);
-
-    // Match text-mode line endings (\r\n -> \n) without exposing output to CRT EOF translation.
-    std::string out;
-    out.reserve(raw.size());
-    for (size_t i = 0; i < raw.size(); ++i) {
-        if (raw[i] == '\r' && i + 1 < raw.size() && raw[i + 1] == '\n') continue;
-        out.push_back(raw[i]);
-    }
-    return out;
-#else
     int pfd[2] = {-1, -1};
     if (pipe2(pfd, O_CLOEXEC) != 0) return std::nullopt;
     const int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
@@ -146,75 +81,8 @@ std::optional<std::string> capture_output(const std::vector<std::string>& argv, 
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     return out;
-#endif
 }
 
-#if defined(_WIN32)
-// --------------------------------------------------------------------------------------------- Windows
-
-int64_t process_id() { return (int64_t) GetCurrentProcessId(); }
-
-std::string host_os_name() { return "Windows"; }
-
-std::string python_interpreter(const std::string& root) {
-    const std::string venv = root + "/.venv/Scripts/python.exe";
-    return path_executable(venv) ? venv : "python";
-}
-
-void prefer_oom_victim() {}
-
-bool keep_full_speed() {
-    PROCESS_POWER_THROTTLING_STATE s{};
-    s.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-    s.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;   // the process sets its execution speed itself
-    s.StateMask = 0;                                            // and it is never lowered
-    return SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &s, sizeof s) != 0;
-}
-
-bool gpu_memory_pages() { return true; }
-
-bool stderr_is_terminal() {
-    if (!_isatty(_fileno(stderr))) return false;
-    const HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
-    DWORD mode = 0;
-    if (h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &mode)) return false;
-    return (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0 || SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0;
-}
-
-void set_stdio_binary() {
-    _setmode(_fileno(stdin), _O_BINARY);
-    _setmode(_fileno(stdout), _O_BINARY);
-    _setmode(_fileno(stderr), _O_BINARY);
-}
-
-std::string meminfo_path() { return std::string(); }
-std::string self_cgroup_path() { return std::string(); }
-std::string cgroup_root() { return std::string(); }
-
-ProcessMemory process_memory() {
-    ProcessMemory m;
-    MEMORYSTATUSEX ms{};
-    ms.dwLength = sizeof ms;
-    if (GlobalMemoryStatusEx(&ms)) m.avail_mib = ms.ullAvailPhys >> 20;
-    PROCESS_MEMORY_COUNTERS_EX pmc{};
-    pmc.cb = sizeof pmc;
-    if (K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc)) {
-        m.faults = pmc.PageFaultCount;
-        m.rss_mib = pmc.WorkingSetSize >> 20;
-        m.commit_mib = pmc.PrivateUsage > pmc.WorkingSetSize ? (pmc.PrivateUsage - pmc.WorkingSetSize) >> 20 : 0;
-    }
-    return m;
-}
-
-int disk_rotational(const std::string&, std::string&) {
-    return -1;   // sysfs names the queue on Linux; unknown means the caller does not warn
-}
-
-ThreadWaits threads_in_disk_wait() {
-    return ThreadWaits{};   // state D and wchan are Linux readings; there is no per-thread wait address to list here
-}
-
-#else
 // --------------------------------------------------------------------------------------------- Linux
 
 int64_t process_id() { return (int64_t) getpid(); }
@@ -314,6 +182,5 @@ ThreadWaits threads_in_disk_wait() {
     return w;
 }
 
-#endif
 
 }  // namespace basalt::platform

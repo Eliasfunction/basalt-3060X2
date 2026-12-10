@@ -65,15 +65,6 @@ __device__ __forceinline__ float ue8m0_scale_f32(unsigned byte) {
 template <int KS>
 __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                           unsigned sfb) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-    constexpr unsigned short kBid = (unsigned short) KS;
-    constexpr unsigned short kTid = 0;
-    asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
-                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
-                   "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
-#else
     const int lane = threadIdx.x & 31, group = lane >> 2, tig = lane & 3;
     const unsigned sfa0_w = __shfl_sync(0xffffffffu, sfa, (group << 2) | 0);
     const unsigned sfa1_w = __shfl_sync(0xffffffffu, sfa, (group << 2) | 1);
@@ -102,7 +93,6 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
     c[1] += t1 * (sa0 * sb1);
     c[2] += t2 * (sa1 * sb0);
     c[3] += t3 * (sa1 * sb1);
-#endif
 }
 
 // ---------------------------------------------------------------------------------------- planning & quantizer
@@ -337,16 +327,6 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                 for (int mt = 0; mt < 4; ++mt)
                     ldsm4(af[mt][0], af[mt][1], af[mt][2], af[mt][3],
                           smem_addr(as + swa(warp_m * 64 + mt * 16 + a_row, KS * 32 + a_col)));
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-#pragma unroll
-                for (int r = 0; r < 4; ++r) {
-                    const uint8_t* q = bp[r] + KS * 32;
-                    const unsigned b0 = *reinterpret_cast<const uint32_t*>(q + 4 * tig);
-                    const unsigned b1 = *reinterpret_cast<const uint32_t*>(q + 16 + 4 * tig);
-#pragma unroll
-                    for (int mt = 0; mt < 4; ++mt) mma_mxfp8<KS>(acc[mt][r], af[mt], b0, b1, sfa[mt], sfb[r]);
-                }
-#else
                 // Hoist E4M3->FP16 decoding and UE8M0 scale shuffles out of the 4x4 (r x mt) loop
                 float sa0[4], sa1[4];
                 unsigned a0l[4], a0h[4], a1l[4], a1h[4];
@@ -400,7 +380,6 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                         acc[mt][r][3] += t[mt][r][3] * (sa1[mt] * sb1);
                     }
                 }
-#endif
             };
             step.template operator()<0>();
             step.template operator()<1>();
