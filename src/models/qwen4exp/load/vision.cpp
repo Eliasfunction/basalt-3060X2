@@ -5,9 +5,11 @@
 #include "basalt/log.hpp"
 
 namespace {
-// --ple-io auto: the table is locked in RAM when the host (and the container's memory limit) keeps this much free
-// beside it for the rest of the start (pinned buffers, the experts' RAM homes, the server); else it is read from the SSD
-constexpr uint64_t kPleRamHeadroom = 8ull << 30;
+// --ple-io auto (the default): the table goes to RAM when the host (and the container's memory limit) keeps this much
+// free beside it for the rest of the start (pinned buffers, the experts' RAM homes, the server), locked where the memlock
+// limit allows and resident but unlocked where it does not (one warning line, the start goes on); else it is read from
+// the SSD as --ple-io direct does
+constexpr uint64_t kPleRamHeadroom = 4ull << 30;
 
 bool ple_ram_fits(uint64_t table_bytes) {
     basalt::platform::HostMemory hm;

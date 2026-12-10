@@ -59,7 +59,7 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 
 | Flag | Binary | Default | What it does |
 |---|---|---|---|
-| `--ple-io direct`, `ram` | engine | `direct` | Read the n-gram table unbuffered (`direct`) or lock it in RAM (`ram`). |
+| `--ple-io auto`, `direct`, `ram` | engine | `auto` | The n-gram table in RAM when RAM keeps 4 GiB free beside it (locked where the memlock limit allows), else read unbuffered from the SSD (`auto`); always unbuffered (`direct`); always in RAM (`ram`). |
 | `--ple-row-cache`, `--ple-inflight`, `--ple-delay-us` | engine | 1048576 rows, 256, 0 | Row cache size, outstanding reads, and injected read delay for tests. |
 
 ## Quality suite, KLD gate and bench
