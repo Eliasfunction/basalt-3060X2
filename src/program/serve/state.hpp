@@ -142,19 +142,17 @@ public:
     /// Writes the `CONV` line with the RAM tier's figures (a restore adds the tokens it returned and its ms), for
     /// every model after it parks or restores a conversation.
     void report_conversations(long long restored = -1, double restored_ms = 0);
-    /// Once per drop below the RAM guard's floor, between steps: the parked conversations leave RAM (to the disk tier
-    /// when it is on and holds no copy of them yet, the others are dropped), the checkpoint blocks kept for reuse are
-    /// freed and the heap's free pages return to the OS. The checkpoints stay: a request may already resume from one.
+    /// Once per drop below the RAM guard's floor, between steps: the parked conversations leave RAM, the checkpoint
+    /// blocks kept for reuse are freed and the heap's free pages return to the OS. The checkpoints stay: a request may already resume from one.
     void shed_if_low();
     /// From READY on the RAM guard watches MemAvailable against the reserve (--ram-reserve-mib); with 0 it never
-    /// starts. The disk tier keeps a GiB above that floor either way.
+    /// starts.
     void start_guard();
     virtual int64_t slot_context(int slot) const = 0;
     virtual bool copy_to_slot(int b, const std::vector<int32_t>& ids, std::string& e) = 0;
     virtual bool slots_share_cells() const { return true; }   // one slot's positional state can be copied to another
     virtual bool slot0_solo() const = 0;   // slot 0 of the batch windows is the solo session
     virtual void enc_command(const std::string& cmd) = 0;
-    virtual size_t spill_to_disk(bool at_exit, size_t limit) = 0;
     virtual bool park_idle_engine(std::string& e) = 0;
     virtual void kv_ceiling_note() {}   // a model with an elastic KV sends its ceiling again when it moves
     // ---- the console's figures (console_stats.hpp), once the server sends STATS

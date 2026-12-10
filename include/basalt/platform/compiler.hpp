@@ -19,8 +19,8 @@
 namespace basalt::platform {
 
 /// Which architecture this build targets. Shared code calls an x86 kernel only inside `if constexpr (kX86)` (or from a
-/// file CMake builds for x86 alone), and a NEON one only under kArm64.
-inline constexpr bool kX86 = true, kArm64 = false;
+/// file CMake builds for x86 alone).
+inline constexpr bool kX86 = true;
 
 /// CPUID leaf `leaf`, subleaf `sub`: r[0..3] = EAX, EBX, ECX, EDX.
 inline void cpuid(unsigned leaf, unsigned sub, unsigned (&r)[4]) {
