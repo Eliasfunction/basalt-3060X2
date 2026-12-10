@@ -1739,10 +1739,11 @@ __global__ void __launch_bounds__(256) native_gu_kernel(const unsigned long long
 // so 6 takes such windows in one pass; 8 would take ~64-80 registers.
 constexpr int GRP_NC = 6;
 
-// KC > 0: rows of KC calls (row_dot_multi's KC), and when every group has its own block row (no group stride) the
+// NCX: the entries a pass takes (GRP_NC, or 8 under --exp gu_nc8 for windows of 7-8 tokens); a column's value does not
+// depend on it (row_dot_multi).  KC > 0: rows of KC calls (row_dot_multi's KC), and when every group has its own block row (no group stride) the
 // dependents (the SwiGLU, then down) are let in at the start, so their launches and down's weight prefetch overlap the
 // last wave; with the stride the waiting blocks would hold their slots through several waves.
-template<int TG, bool STAGE_GRID = kStageIqGrid<TG>, int KC = 0>
+template<int TG, bool STAGE_GRID = kStageIqGrid<TG>, int KC = 0, int NCX = GRP_NC>
 __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                               const int32_t* __restrict__ grp_start,
                                                               const int32_t* __restrict__ n_groups,
@@ -1768,8 +1769,8 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
         const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
         [[maybe_unused]] const float sc = expert_out_scale<TG>(grp_ptr[g], L, is_up ? 1 : 0);
-        for (int e = e0; e < e1; e += GRP_NC) {
-            const int n = min(GRP_NC, e1 - e);
+        for (int e = e0; e < e1; e += NCX) {
+            const int n = min(NCX, e1 - e);
             if (n == 1) {
                 const int off1[1] = { ent_tok[e] * xb };
                 float s1[1];
@@ -1783,14 +1784,14 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
                 tail_scale<TG>(s2, sc);
                 if (lane < 2) dst[(size_t) (e + lane) * L.n_ff + r] = s2[lane];
             } else {
-                int off[GRP_NC];
+                int off[NCX];
 #pragma unroll
-                for (int c = 0; c < GRP_NC; ++c) off[c] = ent_tok[e + min(c, n - 1)] * xb;
-                float s[GRP_NC];
-                row_dot_multi<TG, GRP_NC, false, STAGE_GRID, KC>(wr, xq, off, n, nb, lane, s, s_grid);
+                for (int c = 0; c < NCX; ++c) off[c] = ent_tok[e + min(c, n - 1)] * xb;
+                float s[NCX];
+                row_dot_multi<TG, NCX, false, STAGE_GRID, KC>(wr, xq, off, n, nb, lane, s, s_grid);
                 tail_scale<TG>(s, sc);
 #pragma unroll
-                for (int c = 0; c < GRP_NC; ++c)
+                for (int c = 0; c < NCX; ++c)
                     if (c < n && lane == c) dst[(size_t) (e + c) * L.n_ff + r] = s[c];
             }
         }
@@ -3206,6 +3207,18 @@ void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int
 
 #include "gu2.cuh"
 
+// --exp gu_nc8=1: the grouped gate/up kernel takes 8 entries a pass instead of 6, so a group of 7-8 entries (an expert
+// that most rows of a --spec 7/8 window, or of two slots' batch window, route to) reads its weights once, not twice.
+// The values are the same bits either way (a column's dot does not depend on the pass width).
+static bool gu_nc8() {
+    static const bool on = [] {
+        const bool b = basalt::core::exp_flag("gu_nc8") == 1.0;
+        if (b) basalt::log::info("basalt", "grouped gate/up: 8 entries a pass (--exp gu_nc8)");
+        return b;
+    }();
+    return on;
+}
+
 template<int TG>
 void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L,
@@ -3262,8 +3275,10 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
             native_gu_multi_kernel<TG, false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
             return;
         }
-        native_gu_multi_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
-    } else native_gu_multi_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+        if (gu_nc8()) native_gu_multi_kernel<TG, kStageIqGrid<TG>, 0, 8><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+        else native_gu_multi_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+    } else if (gu_nc8()) native_gu_multi_kernel<TG, kStageIqGrid<TG>, 0, 8><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+    else native_gu_multi_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
 }
 
 // The rows native_down_sub8_kernel takes: kDownSub8Calls calls of a split format that native_down_multi_kernel runs
