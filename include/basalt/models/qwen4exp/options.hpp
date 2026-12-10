@@ -58,6 +58,12 @@ struct Options : CommonOptions {
     /// Opt-in: the expert cache in physical segments (CUDA virtual memory management), so the serve loop's
     /// `VRAM <reserve_mib>` command can give part of it back to other programs and take it again.  Off: one cudaMalloc.
     bool vram_elastic = false;
+    /// `--fixed-memory`: every placement is made at start and never moved while serving.  Each slot holds its whole
+    /// --max-context of K/V from start (no elastic KV), the prompt path reads in chunks of its own buffers (the cache
+    /// lends no slot; 2048-token chunks unless --prefill is given), the adaptive tier is off, and the experts the
+    /// cache does not hold stay where the start put them (RAM, then the file).  For a card shared with other resident
+    /// programs (the digital-human voice set), where moving VRAM while they run is not wanted.
+    bool fixed_memory = false;
     int64_t vram_segment_mib = 512;
     /// Batched prompt processing in chunks of this many tokens (0 = the token path).
     int64_t prefill_chunk = 0;

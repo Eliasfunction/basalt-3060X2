@@ -35,7 +35,10 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
     // the GPU does not hold go to page-locked RAM when they fit (a plain file mapping when not); the adaptive tier
     // of a server on one card runs a round every window.  An explicit flag always wins.
     if (!o.spec_given && (!o.mtp.empty() || !o.dflash2.empty())) o.spec = 8;
-    if (!o.prefill_given) {
+    if (!o.prefill_given && o.fixed_memory) {   // buffers of its own, reserved at start beside the cache
+        o.prefill_auto = o.prefill_auto_fit = false;
+        o.prefill_chunk = 2048;
+    } else if (!o.prefill_given) {
         o.prefill_auto = o.prefill_auto_fit = true;
         o.prefill_auto_max = 65536;
         o.prefill_chunk = o.prefill_auto_max;
@@ -45,7 +48,8 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
         o.resident_headroom = 0;
         o.resident_default = true;
     }
-    if (!o.adapt_every_given && o.serve && !multi_gpu) o.adapt_every = 1;
+    if (o.fixed_memory) o.adapt_every = 0;   // no expert moves while serving
+    else if (!o.adapt_every_given && o.serve && !multi_gpu) o.adapt_every = 1;
     if (o.mmap_experts && !o.shared_expert_arena.empty()) {
         basalt::log::error("basalt generate", "--shared-expert-arena backs the resident arena and cannot be used with --mmap-experts");
         return 2;
