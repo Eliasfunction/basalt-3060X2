@@ -244,7 +244,8 @@ void usage() {
                  "                       The copy leaves --ram-reserve-mib free beside what the engine takes after it,\n"
                  "                       and the OS file cache's floor while some experts stay in the file.\n"
                  "  --resident-budget-gib N  the resident mode with at most N GiB of experts in RAM (hottest first;\n"
-                 "                       auto when not set: what fits);\n"
+                 "                       auto when not set: what fits; a server on one card with the elastic KV\n"
+                 "                       keeps only the experts VRAM gives up, while they are out);\n"
                  "                       a budget that would leave less than the RAM floor free is refused, naming\n"
                  "                       the largest safe value.\n", (long long) basalt::program::kDefaultContext);
 }

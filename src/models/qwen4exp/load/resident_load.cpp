@@ -64,6 +64,8 @@ int resident_load(Context& context) {
         // host buffer the engine takes later is allocated or held by now, so the copy takes what is above that, less
         // the driver's tracking of its own pages.
         src.set_file_cache(*context.file_cache);
+        src.set_homes_pin(o.ram_homes && o.resident_pin);
+        uint64_t ram_room = 0;   // the RAM the copy may take: what funds a prompt's loan in the RAM-homes default
         {
             const uint64_t gpu_held = std::min(expert_total_bytes, cache_fill_bytes + peer_only_bytes);
             const uint64_t complement = expert_total_bytes - gpu_held;
@@ -75,6 +77,7 @@ int resident_load(Context& context) {
             if (o.resident_pin) cache_keep = basalt::core::pinned_cache_keep(cache_keep, hm.available - hm.pinnable);
             resident_headroom += cache_keep;
             const uint64_t room = basalt::core::ram_tier_room(avail, resident_headroom, o.resident_pin);
+            ram_room = room;
             const uint64_t copy =
                 std::min({o.resident_budget > 0 ? o.resident_budget : auto_resident_bytes, complement, room});
             const uint64_t file_bytes = complement - copy;
@@ -113,13 +116,16 @@ int resident_load(Context& context) {
             else
                 err = whole_err + "; " + err;
         }
-        if (resident_ok && o.prefill_auto_fit && lend_from >= 0) {
+        if (resident_ok && o.prefill_auto_fit && (lend_from >= 0 || o.ram_homes)) {
             // A lent slot whose expert the complement holds is refilled from RAM; the others are read from the file.
             // Allow the backed slots plus a fixed amount of file reading per prompt.  Those reads are evictable page
             // cache that the refill passes through once, so two chunks' worth are funded; the read-time cap
-            // (kMaxAutoChunk) bounds the chunk, so the ceiling stops there too.
-            const int64_t allow = std::max<int64_t>(0, src.resident_lent_slots() - kv_tail_slots) +
-                                  (int64_t) (2 * basalt::platform::kPromptFileReadBytes / std::max<uint64_t>(1, basalt::kernels::cpu::expert_layout().max_blob));
+            // (kMaxAutoChunk) bounds the chunk, so the ceiling stops there too.  The RAM-homes default backs a lent
+            // slot with a home while the loan is out, beside the KV's homes (the tail's at most): the RAM room funds both.
+            const uint64_t blob = std::max<uint64_t>(1, basalt::kernels::cpu::expert_layout().max_blob);
+            const int64_t backed = o.ram_homes ? (int64_t) (ram_room / blob) : src.resident_lent_slots();
+            const int64_t allow = std::max<int64_t>(0, backed - kv_tail_slots) +
+                                  (int64_t) (2 * basalt::platform::kPromptFileReadBytes / blob);
             const auto funded = [&](int64_t t) { return serve_loans::lend_slots(xcache, g, ss, t) <= allow; };
             const int64_t cap = std::min<int64_t>(auto_ceiling, kMaxAutoChunk);
             int64_t chunk_cap = engine_local::biggest_chunk(cap, funded);
@@ -132,6 +138,10 @@ int resident_load(Context& context) {
             context.after->push_back([&](std::string& e) {
                 if (!src.finish_complement(context.loader->unbuffered(), e)) return false;
                 if (o.serve) basalt::platform::watch_resident_ram(true, src.resident_bytes());
+                if (o.ram_homes)
+                    basalt::log::info("basalt generate", "RAM homes: RAM holds only the experts the VRAM cache gives up "
+                                      "(to the KV, the window graphs or a prompt's loan), and gives it back as they "
+                                      "return to VRAM");
                 basalt::log::info("basalt generate", "resident RAM mode: %.2f GiB of experts in RAM (%s), %lld in the GPU "
                                      "cache; adaptive swaps %s",
                              (double) src.resident_bytes() / 1073741824.0,
@@ -140,6 +150,8 @@ int resident_load(Context& context) {
                              o.adapt_every > 0 && o.adapt_swaps > 0 ? "exchange them with the GPU cache (no file reads)"
                                                                     : "off");
                 measure_pinned_share();   // the loans sized from here on see the pinned complement
+                // the RAM-homes default pins a lent slot's home when the loan goes out: the loan streams by DMA
+                if (o.ram_homes && o.resident_pin) basalt::prefill::Prefill::set_pinned_share(1.0);
                 auto_lend_pct = lend_pct_for_share();
                 if (o.prefill_auto)
                     basalt::log::info("basalt generate", "prompt path lends at most %lld%% of the cache (%.0f%% of the expert "

@@ -367,6 +367,9 @@ public:
     uint64_t homes_bytes() const;
     /// RAM above the reserve that a take leaves free (the engine's later allocations).
     void set_homes_reserve(uint64_t bytes) { homes_reserve_ = bytes; }
+    /// Homes page-locked and mapped even when the compact copy is not (an empty copy: the RAM-homes default, where RAM
+    /// holds only what the VRAM cache gave up), so a prompt streams them by DMA as it would the copy.
+    void set_homes_pin(bool pin) { homes_pin_ = pin; }
     /// The shape of the file cache the experts left in the file read through: the top-up leaves its floor free.
     void set_file_cache(const FileCache& c) { file_cache_ = c; }
     /// Debug: whether `bytes` equal the expert's bytes in the model files.
@@ -430,6 +433,7 @@ private:
     bool top_pinned_ = false;
     std::vector<detail::HomeRegion> homes_;
     uint64_t homes_reserve_ = 0;
+    bool homes_pin_ = false;
     FileCache file_cache_;
     bool exchange_live() const;   // a staged exchange's buffer is still read in place of a slot
     uint64_t homes_next_ = 0;   // the next region's base (0: none yet)

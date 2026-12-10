@@ -140,7 +140,8 @@ bool QfnEngine::cache_regrow(std::string& e) {
     const int64_t live = xcache.slots();
     auto usable = [&](int64_t j) {
         const int64_t l = j / g.n_expert, ex = j % g.n_expert;
-        return host_res[(size_t) j] < 0 && (!src.complement_ready() || src.has_resident(l, ex)) &&
+        // (the RAM-homes default also refills an expert whose home the RAM could not give from the model file)
+        return host_res[(size_t) j] < 0 && (!src.complement_ready() || o.ram_homes || src.has_resident(l, ex)) &&
                !(peer.valid() && peer.has(l, ex));
     };
     std::vector<std::pair<int32_t, int32_t>> keep_out;
@@ -171,6 +172,7 @@ bool QfnEngine::cache_regrow(std::string& e) {
     if (!xcache.sync_queued(ferr)) { e = "elastic KV: " + ferr; return false; }
     res_upload();
     relend();
+    homes_settle();   // the experts back in their slots give their RAM back
     return true;
 }
 
@@ -325,6 +327,7 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
         const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
         const int64_t keep = std::max<int64_t>(0, (xcache.mapped_bytes() - (add - room)) / gran * gran);
         if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), "elastic KV", e)) return false;
+        if (!home_before_taking(xcache.slots_after_shrink(keep), "elastic KV", e)) return false;
         if (!xcache.shrink(keep, e)) return false;
         const int64_t live = xcache.slots();
         std::vector<int32_t> off;
@@ -384,6 +387,7 @@ bool QfnEngine::graph_room(uint64_t bytes, std::string& e) {
         return false;
     }
     if (kv_keep_routed && !move_routed_below(xcache.slots_after_shrink(keep), "batch window graphs", e)) return false;
+    if (!home_before_taking(xcache.slots_after_shrink(keep), "batch window graphs", e)) return false;
     if (!xcache.shrink(keep, e)) return false;
     const int64_t live = xcache.slots();
     std::vector<int32_t> off;

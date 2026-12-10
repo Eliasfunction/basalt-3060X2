@@ -38,6 +38,11 @@ struct Options : CommonOptions {
     uint64_t resident_headroom = 8ull << 30;
     bool resident_soft = false;
     bool resident_cpu_explicit = false;   // --resident-cpu-experts given by itself (not only implied)
+    bool resident_default = false;        // the resident mode is the built-in default (no resident flag or budget given)
+    /// Set at load (resident_plan): the RAM-homes default.  The RAM copy starts with only the experts no VRAM slot holds;
+    /// an expert whose slot the elastic KV, the window graphs or a prompt's loan takes is copied to RAM then, and gives
+    /// its RAM back once it is in a slot again (QfnEngine::home_before_taking, homes_settle).
+    bool ram_homes = false;
     int peer_adapt_swaps = -1;
     /// The peer's experts are held only on the peer, not also in the RAM complement (needs --resident-experts).
     bool peer_exclusive = false;

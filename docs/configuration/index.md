@@ -44,7 +44,7 @@ always wins. It prints one `[server] auto` line, where `ram-experts` is the `res
 | Setting | Rule |
 | --- | --- |
 | `peer-exclusive` | Flash-Next only. On only with a peer card, when the full expert set does not fit in free RAM but the set without the peer's share does |
-| `resident` | Flash-Next only. Free RAM above the safety floor, capped at the experts the GPUs do not hold |
+| `resident` | Flash-Next only. Free RAM above the safety floor, capped at the experts the GPUs do not hold. A server on one card with the elastic KV starts with only those (usually none) and copies the rest on demand ([RAM homes](#ram-homes)) |
 | `pool-affinity` | `auto` |
 | `pool-workers` | physical cores minus the host thread; on hybrid CPUs, P-cores minus one plus half the E-cores |
 
@@ -107,7 +107,7 @@ Command line `--name`; the Where column says which config block takes it.
 | --- | --- | --- | --- | --- |
 | `vram-reserve-mib` | engine | MiB, at least 256 (128 on Linux) | 700 (Flash-Next lowers to 300 on a card with too few slots; unset — 1 GiB — for Inkling-2-Mini) | VRAM kept free on the main card for graphs, scratch and the head. Raised to the floor the kernels need (four slots on Linux: at least 320). Inkling-2-Mini sizes its spill and sessions against the asked reserve and refuses a load that cannot meet it. |
 | `resident-experts` | engine | switch | on with a profile | Flash-Next only. Keep experts the GPU does not hold in page-locked RAM. Falls back to a file mapping when RAM is short. |
-| `resident-budget-gib` | engine | GiB | auto | At most N GiB of experts in RAM, hottest first. |
+| `resident-budget-gib` | engine | GiB | auto ([RAM homes](#ram-homes) on one card with the elastic KV) | At most N GiB of experts in RAM, hottest first. Given, it turns RAM homes off and keeps the copy made at start. |
 | `mmap-experts` | engine | switch | off | Flash-Next only. Use a file mapping instead of the RAM copy. The first rounds after a restart run slower while pages fault in, so drop them from benchmarks. |
 | `shared-expert-arena` | engine | file path | off | Flash-Next only. One shared file for the resident arena across processes (put it on `/dev/shm`). |
 | `expert-profile` | engine | file | `data/profiles/<arch>-<layers>x<experts>.prof` | Which experts start in VRAM. |
@@ -122,6 +122,24 @@ Command line `--name`; the Where column says which config block takes it.
 | `adapt-swaps` | engine | integer | 96 (`0` = off) | Flash-Next only. Most experts one round swaps into the main GPU. [adaptive](adaptive.md) |
 | `peer-adapt-swaps` | engine | integer | `adapt-swaps` | Flash-Next only. Most experts one round swaps into the peer card. |
 | `adapt-decay` | engine | number | 0.85 (0.7 with `gpu-mode split`) | Flash-Next only. Factor applied to routing counts after each round. [adaptive](adaptive.md) |
+
+### RAM homes
+
+Flash-Next, a server on one card with the elastic KV (`kv-resident` 0, no `vram-elastic`), and none of `resident-experts`,
+`resident-cpu-experts`, `resident-budget-gib` or `mmap-experts` given. VRAM holds every expert it can; the KV backs only the
+cells a conversation reaches. RAM starts with only the experts VRAM cannot hold (none when the pack fits), not a second
+copy of the rest. An expert moves to RAM when its slot is taken, and only then:
+
+- The KV grows past the free VRAM: the cache's last slots (the profile's coldest experts) go to the KV, their experts to RAM,
+  where the CPU computes them. The KV gives cells back when a conversation ends, is parked or is cut shorter; the cache
+  maps those slots again, refills them from RAM and frees that RAM.
+- A prompt read lends the cache's last slots to its buffers: those experts go to RAM while the read runs and come back
+  after it, and the RAM goes with them.
+- A batch window's graphs take room from the cache like the KV.
+
+RAM too short for a move is no error: those experts are read from the model file. The start line says `RAM homes`; each
+move logs `RAM homes: N experts copied ...` and each return `RAM homes: N experts are in VRAM again ...`. A reply on
+a context VRAM holds whole is the same as with the copy made at start.
 
 ## Prompt processing
 

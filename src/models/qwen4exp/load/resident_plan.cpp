@@ -202,6 +202,12 @@ int resident_plan(Context& context) {
     // below it the prompt path's lend region as before: the RAM decides how far down that goes, as it does today
     if (kv_tail_slots > 0)
         lend_from = lend_from >= 0 ? std::max<int64_t>(0, lend_from - kv_tail_slots) : xcache.slots() - kv_tail_slots;
+    // The RAM-homes default (the resident mode left at its default, one GPU serving with the elastic KV): RAM starts with
+    // only the experts no slot holds, not the tail's and the lend region's.  Those are copied to RAM when the KV, the
+    // window graphs or a prompt's loan takes their slots, and give the RAM back when they are in a slot again.
+    o.ram_homes = o.serve && o.resident_default && kv_tail_slots > 0 && stages.empty() && o.peer_device < 0 &&
+                  o.peer_devices.empty();
+    if (o.ram_homes) lend_from = -1;
     // ---- the start-up picks for the settings the user left out (peer-exclusive, resident RAM, pool affinity and
     // size): one pure rule over what this machine and pack have, so a given setting is never replaced.  The pool is
     // built here, with the picks.

@@ -43,6 +43,7 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
     if (!o.mmap_experts && !o.resident_cpu_experts && o.shared_expert_arena.empty() && !o.expert_profile.empty()) {
         o.mmap_experts = o.resident_cpu_experts = o.resident_pin = o.resident_soft = true;
         o.resident_headroom = 0;
+        o.resident_default = true;
     }
     if (!o.adapt_every_given && o.serve && !multi_gpu) o.adapt_every = 1;
     if (o.mmap_experts && !o.shared_expert_arena.empty()) {

@@ -35,29 +35,34 @@ void QfnEngine::relend() {   // the prompt path's loan: the end of the slots lef
     p.first_now = -1;   // laid out again at the next loan
 }
 
-// The resident RAM mode holds only the experts no slot holds, so an expert in a slot about to go has no RAM
-// copy: it is copied from its slot into a RAM home first and read from there like the compact copy's.  Refused
-// (nothing copied) when the RAM above the floor cannot take them.  `live`: the slots that stay.
-bool QfnEngine::home_given_up(int64_t live, std::string& e) {
-    if (!src.complement_ready()) return true;
-    // the slots the loan will overwrite keep a RAM copy too, so a prompt never costs a file read
-    int64_t from = live;
-    if (!pf_parts.empty() && pf_parts[0].first >= 0) {
-        int64_t c = 0;
-        from = std::min<int64_t>(live, loan_plan(live, c));
+// The experts in CUDA0's slots from `from` on that RAM does not hold, less `skip` (entries whose slots hold a prompt's
+// buffers, not their expert), are copied from their slots into RAM homes and read from there like the compact copy's.
+// `refused`: the RAM above the floor cannot take them (nothing copied, `e` says why); false otherwise only on a CUDA error.
+bool QfnEngine::home_slots(int64_t from, std::string& e, bool& refused,
+                           const std::vector<serve_loans::LentEntry>* skip) {
+    refused = false;
+    std::vector<uint8_t> skipped;
+    if (skip != nullptr && !skip->empty()) {
+        skipped.assign(host_res.size(), 0);
+        for (const auto& [i, slot] : *skip) skipped[(size_t) i] = 1;
     }
+    // in slot order: the cache maps its slots back from the lowest, so the homes of the first to return share regions,
+    // which then go back whole (homes_reclaim) instead of leaving every region partly used
+    std::vector<std::pair<int32_t, int32_t>> by_slot;   // (slot, expert index)
+    for (size_t i = 0; i < host_res.size(); ++i)
+        if (host_res[i] >= from && (skipped.empty() || skipped[i] == 0) &&
+            !src.has_resident((int64_t) i / g.n_expert, (int64_t) i % g.n_expert))
+            by_slot.emplace_back(host_res[i], (int32_t) i);
+    if (by_slot.empty()) return true;
+    std::sort(by_slot.begin(), by_slot.end());
     std::vector<std::pair<int32_t, int32_t>> give;
     std::vector<int32_t> slots;
-    for (size_t i = 0; i < host_res.size(); ++i) {
-        const int64_t layer = (int64_t) i / g.n_expert, ex = (int64_t) i % g.n_expert;
-        if (host_res[i] >= from && !src.has_resident(layer, ex)) {
-            give.emplace_back((int32_t) layer, (int32_t) ex);
-            slots.push_back(host_res[i]);
-        }
+    for (const auto& [slot, i] : by_slot) {
+        give.emplace_back((int32_t) (i / g.n_expert), (int32_t) (i % g.n_expert));
+        slots.push_back(slot);
     }
-    if (give.empty()) return true;
     std::vector<uint8_t*> dst;
-    if (!src.homes_take(give, e, dst)) return false;
+    if (!src.homes_take(give, e, dst)) { refused = true; return false; }
     for (size_t k = 0; k < give.size(); ++k) {
         const size_t bytes = (size_t) basalt::kernels::cpu::expert_layout().blob_bytes(give[k].first);
         if (cudaMemcpyAsync(dst[k], xcache.device_slot(slots[k]), bytes, cudaMemcpyDeviceToHost, 0) != cudaSuccess) {
@@ -76,9 +81,79 @@ bool QfnEngine::home_given_up(int64_t live, std::string& e) {
         return false;
     }
     src.homes_commit();
-    basalt::log::info("basalt serve", "VRAM: %zu experts moved from the cache to RAM (%.0f MiB held)", give.size(),
+    basalt::log::info("basalt serve", "RAM homes: %zu experts copied from the VRAM cache to RAM (%.0f MiB held)", give.size(),
                  (double) src.homes_bytes() / 1048576.0);
     return true;
+}
+
+// The resident RAM mode holds only the experts no slot holds, so an expert in a slot about to go has no RAM
+// copy: it is copied from its slot into a RAM home first.  Refused (nothing copied) when the RAM above the floor
+// cannot take them.  `live`: the slots that stay.
+bool QfnEngine::home_given_up(int64_t live, std::string& e) {
+    if (!src.complement_ready()) return true;
+    // the slots the loan will overwrite keep a RAM copy too, so a prompt never costs a file read
+    int64_t from = live;
+    if (!pf_parts.empty() && pf_parts[0].first >= 0) {
+        int64_t c = 0;
+        from = std::min<int64_t>(live, loan_plan(live, c));
+    }
+    bool refused = false;
+    return home_slots(from, e, refused);
+}
+
+// Before the homes change: the last window has committed (no pool thread or PCIe read uses a place), the adaptive tier's
+// swaps have landed (none still writes a slot or holds an exchange), and the device is idle.
+bool QfnEngine::homes_quiesce(const char* why, std::string& e) {
+    if (!ver.wait_commit(e)) return false;
+    apply_pending(true);
+    if (!xq_drain()) { e = std::string(why) + ": an adaptive swap failed"; return false; }
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        e = std::string(why) + ": " + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    return true;
+}
+
+// The RAM-homes default (Options::ram_homes): before the elastic KV, the window graphs or a prompt's loan (`why`) take
+// CUDA0's slots from `first` on, their experts get RAM homes.  The work in flight lands first (a swap could still write a
+// slot, a window still read the table).  RAM too short for them is no error: those experts are read from the model file
+// then, as without a RAM copy.  `skip`: as home_slots.
+bool QfnEngine::home_before_taking(int64_t first, const char* why, std::string& e,
+                                   const std::vector<serve_loans::LentEntry>* skip) {
+    if (!o.ram_homes || !src.complement_ready()) return true;
+    bool due = false;
+    for (size_t i = 0; i < host_res.size() && !due; ++i)
+        due = host_res[i] >= first && !src.has_resident((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);
+    if (!due) return true;
+    if (!homes_quiesce(why, e)) return false;
+    bool refused = false;
+    if (home_slots(first, e, refused, skip)) return true;
+    if (!refused) return false;
+    basalt::log::warn("basalt serve", "%s: %s; their experts are read from the model file", why, e.c_str());
+    e.clear();
+    return true;
+}
+
+// The RAM-homes default: every expert in a slot again gives its RAM home up (the KV gave its cells back, or a prompt's
+// loan came back), and the regions no expert uses go back to the OS.  Between requests, as the homes' other calls.
+void QfnEngine::homes_settle() {
+    if (!o.ram_homes || !src.complement_ready() || src.homes_bytes() == 0) return;
+    bool due = false;
+    for (size_t j = 0; j < host_res.size() && !due; ++j)
+        due = host_res[j] >= 0 && src.has_resident((int64_t) j / g.n_expert, (int64_t) j % g.n_expert);
+    if (!due) return;
+    // a window launched before the table moved may still read a home about to be freed
+    if (std::string qe; !homes_quiesce("RAM homes", qe)) {
+        basalt::log::warn("basalt serve", "%s; the RAM homes are kept", qe.c_str());
+        return;
+    }
+    size_t released = 0;
+    for (size_t j = 0; j < host_res.size(); ++j)
+        if (host_res[j] >= 0 && src.home_release((int64_t) j / g.n_expert, (int64_t) j % g.n_expert)) ++released;
+    if (released == 0) return;
+    const uint64_t freed = src.homes_reclaim() + src.homes_compact();
+    basalt::log::info("basalt serve", "RAM homes: %zu experts are in VRAM again, %.0f MiB of RAM given back, %.0f MiB "
+                      "held", released, (double) freed / 1048576.0, (double) src.homes_bytes() / 1048576.0);
 }
 
 // `for_sleep` (SLEEP and WAKE): the cache goes to its smallest size and comes back to the same placement, with no

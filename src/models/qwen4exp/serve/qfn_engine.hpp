@@ -451,7 +451,13 @@ private:
     void make_view(basalt::core::SessionState& v, int b, size_t stage = 0);
     int32_t loan_plan(int64_t live, int64_t& chunk);
     void relend();
+    bool home_slots(int64_t from, std::string& e, bool& refused,
+                    const std::vector<serve_loans::LentEntry>* skip = nullptr);
     bool home_given_up(int64_t live, std::string& e);
+    bool homes_quiesce(const char* why, std::string& e);
+    bool home_before_taking(int64_t first, const char* why, std::string& e,
+                            const std::vector<serve_loans::LentEntry>* skip = nullptr);
+    void homes_settle();
     bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr);
     int64_t cache_floor_slots();
     int64_t kv_ceiling();

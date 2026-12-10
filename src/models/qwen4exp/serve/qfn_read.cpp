@@ -252,6 +252,9 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
             if (!rt_.move_routed_below(first, "prompt loan", e, &again)) return false;
             any = true;
         }
+        // the RAM-homes default: the loan's experts get RAM homes before its buffers overwrite their slots (the ones it
+        // takes again hold buffers already, and kept their homes), and finish() gives the homes back
+        if (&p == &rt_.pf_parts[0] && !rt_.home_before_taking(first, "prompt loan", e, &again)) return false;
         if (want != p.sp->chunk() || first != p.first_now || p.sp->ring_depth() != ring_now) {
             if (!p.sp->relayout(want, p.cache->device_slot(first), rt_.part_bytes(p, first), e)) return false;
             free_own(p);   // the layout has left its own memory
@@ -323,6 +326,7 @@ bool QfnRead::finish(std::string& e) {
     if (!refill(e)) return false;
     // a read's own memory goes back: the elastic KV prices its ceiling on the free VRAM, so between requests it must not hold any
     for (PfPart& p : rt_.pf_parts) free_own(p);
+    rt_.homes_settle();   // the loan's experts are in their slots again: their RAM homes go
     return true;
 }
 
