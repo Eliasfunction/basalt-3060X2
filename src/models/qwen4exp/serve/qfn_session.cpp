@@ -158,16 +158,32 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
     const int nfull = std::min(count, MR - count);
     if (rt.df_on) {   // the block drafter: each slot's kept rows join its context, then a block from its anchor
         const cudaStream_t st = rt.ver.stream();
-        for (int ci = 0; ci < count; ++ci) {
+        // the drafting slots' blocks, as many in one pass as the drafter takes, one sync a pass
+        const int per = rt.dflash2.draft_slots();
+        for (int c0 = 0; c0 < nfull; c0 += per) {
+            const int n = std::min(per, nfull - c0);
+            int sb[basalt::core::Dflash2Drafter::kMaxDraftSlots];
+            int32_t an[basalt::core::Dflash2Drafter::kMaxDraftSlots];
+            int64_t ps[basalt::core::Dflash2Drafter::kMaxDraftSlots];
+            for (int k = 0; k < n; ++k) {
+                const int o = ord[c0 + k];
+                const QfnSession& s = *ss[o];
+                sb[k] = s.b_;
+                an[k] = anchors != nullptr ? anchors[o] : rt.win_out[s.r0_ + s.kept_ - 1];
+                ps[k] = pos[o];
+            }
+            if (!rt.dflash2.draft_multi(sb, an, ps, n, st, err)) return {Status::Error, err};
+            rt.dflash2.sync(st);
+            for (int k = 0; k < n; ++k) {
+                QfnSession& s = *ss[ord[c0 + k]];
+                s.n_dr_ = rt.dflash2.take_slot(k, s.dr_, s.dp_, MR);
+                s.since_draft_ = 0;
+            }
+        }
+        for (int ci = nfull; ci < count; ++ci) {
             QfnSession& s = *ss[ord[ci]];
             s.n_dr_ = 0;
-            if (ci < nfull) {
-                if (!rt.dflash2.draft(s.b_, anchors != nullptr ? anchors[ord[ci]] : rt.win_out[s.r0_ + s.kept_ - 1], pos[ord[ci]], st, err)) return {Status::Error, err};
-                s.n_dr_ = rt.dflash2.take(st, s.dr_, s.dp_, MR);
-                s.since_draft_ = 0;
-            } else {
-                ++s.since_draft_;
-            }
+            ++s.since_draft_;
         }
         rt.bt_draft += std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
         if (!rt.commit_settle(err)) return {Status::Error, err};

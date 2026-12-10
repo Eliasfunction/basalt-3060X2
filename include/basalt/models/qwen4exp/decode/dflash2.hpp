@@ -93,6 +93,18 @@ public:
     bool draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err);
     /// The last draft's tokens and chances (block - 1 of them, at most max_n); syncs `s`.
     int take(cudaStream_t s, int32_t* ids, float* conf, int max_n);
+    /// Blocks for several sessions in one pass (count <= draft_slots()): session sess[i]'s block from anchor[i] at pos[i]
+    /// is rows i * block .. of every projection, its attention reads only its own rings, and its candidates and path are
+    /// its own; the drafts land in pinned memory, read by take_slot(i) once `s` has run (after sync(s)).  A slot's drafts
+    /// need not match `draft`'s bits (they only guide the verify window).  draft(sess, ...) is the one-slot call.
+    bool draft_multi(const int* sess, const int32_t* anchor, const int64_t* pos, int count, cudaStream_t s, std::string& err);
+    /// The sessions one draft_multi takes (1 when the head is read without the 2-bit screen, or with NVFP4 projections).
+    int draft_slots() const { return screen_ != nullptr && big_ != kernels::wgemm::Format::Nvfp4 ? multi_ : 1; }
+    void sync(cudaStream_t s) const { cudaStreamSynchronize(s); }
+    /// Slot i's drafts of the last draft_multi (block - 1, at most max_n); `s` must have run.
+    int take_slot(int i, int32_t* ids, float* conf, int max_n) const;
+    /// The sessions a draft_multi takes at most.
+    static constexpr int kMaxDraftSlots = 4;
 
     double ms_draft = 0;
     int64_t rounds = 0;
@@ -157,6 +169,7 @@ private:
     int32_t *h_meta_ = nullptr, *h_ids_ = nullptr;   // pinned
     float* h_conf_ = nullptr;
     int64_t att_cells_ = 0;
+    int multi_ = 1;   // the sessions a draft_multi takes (min(sessions, kMaxDraftSlots)); the scratch holds multi_ blocks
 };
 
 }  // namespace basalt::core
