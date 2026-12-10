@@ -433,7 +433,8 @@ set_source_files_properties(src/kernels/cpu/exl3_avx512.cpp PROPERTIES COMPILE_O
 target_link_libraries(kernels_cpu PUBLIC ggml_quants)
 # MMQ (ggml-cuda) for the prompt path's experts: the kernel, one instance per format the packs use, and the
 # activation quantizer; mmq_host.cu holds its few host symbols
-set(_mmq_types q2_0 iq1_s iq1_m iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs mxfp4 q8_0 q5_0 q5_1 q2_k q3_k q4_k q5_k q6_k nvfp4)
+# the formats of the UD-IQ4_XS Qwen4 pack (IQ4_XS gate/up, Q4_K down, Q2_0 MTP experts, Q8_0 drafter) and its K-quant kin
+set(_mmq_types q2_0 iq4_nl iq4_xs q8_0 q4_k q5_k q6_k)
 # the Q2_0 pack's prompt experts on the engine's own int8 kernels (moe_fused.cu)
 set(_mmq_fast_srcs src/prefill/moe_mmq.cu
             src/prefill/mmq/mmq_host.cu src/prefill/mmq/quantize.cu)
