@@ -1,8 +1,8 @@
 """API request monitor: the recent calls' input, output, reasoning and raw response.
 
 Always on, within RECORDS per model. Self-contained on purpose: the hooks in `serve/handler.py` and `serve/service.py`
-are one call each, so a server update touches at most those few lines. The page lives at /api-monitor, data at
-/api/monitor, assets at serve/web/monitor.{html,js}; the page uses the app's stylesheet.
+are one call each, so a server update touches at most those few lines. The data is at /api/monitor (no page: this
+fork serves the API only).
 """
 from __future__ import annotations
 

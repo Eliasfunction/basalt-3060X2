@@ -456,45 +456,6 @@ def make_handler(target: Service | Router):
         @starting_guard
         def do_GET(self):
             path = request_path(self.path)
-            if path.startswith("/fonts/"):
-                name = path[len("/fonts/"):]
-                f = ROOT / "serve" / "web" / "fonts" / name
-                if "/" in name or "\\" in name or not name.endswith(".woff2") or not f.is_file():
-                    self._json(404, {"error": {"message": "not found"}})
-                    return
-                body = f.read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", "font/woff2")
-                self.send_header("Cache-Control", "max-age=86400")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-            if path.startswith("/web/"):
-                name = path[len("/web/"):]
-                types = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
-                         ".svg": "image/svg+xml", ".png": "image/png"}
-                f = ROOT / "serve" / "web" / name
-                ext = os.path.splitext(name)[1]
-                if "/" in name or "\\" in name or ext not in types or not f.is_file():
-                    self._json(404, {"error": {"message": "not found"}})
-                    return
-                body = f.read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", types[ext])
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-            if path == "/api-monitor":                      # the page is inert without the data, so it needs no key
-                body = (ROOT / "serve" / "web" / "monitor.html").read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
             if path == "/api/monitor":
                 if not self._authorized():
                     return self._json(401, {"error": {"message": "unauthorized"}})
@@ -541,13 +502,6 @@ def make_handler(target: Service | Router):
             elif path == "/api/state/stream":
                 if self._authorized():
                     stream_state(self, self.server.ui_state)
-            elif path == "":
-                body = (ROOT / "serve" / "web" / "index.html").read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
             elif path in ("/health", "/api/health"):
                 if router.registering and not router.services:
                     return self._json(503, {"status": "starting", "service": "basalt", "api_key": bool(shared.api_key),

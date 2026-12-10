@@ -101,25 +101,6 @@ def url_host(host: str) -> str:
     return here
 
 
-def open_when_ready(svc, url, now=False, opener=None):
-    """Open the page once, after the first weights load; at once when no load is under way (mock, lazy)."""
-    if opener is None:
-        import webbrowser
-        opener = webbrowser.open
-    if now:
-        opener(url)
-        return
-    done, previous = [], svc.on_loaded
-
-    def loaded():
-        if previous is not None:
-            previous()
-        if not done:
-            done.append(1)
-            opener(url)
-    svc.on_loaded = loaded
-
-
 def model_file_problems(settings) -> list[str]:
     """One plain line for each configured model whose file is missing, a directory or unreadable (the same paths the
     engine is given: relative ones are already resolved against the config file)."""
@@ -627,7 +608,7 @@ def main() -> int:
     httpd = serve(router, host=a.host, port=a.port)
     here = url_host(a.host)
     # the one place the addresses and the APIs are printed: the server listens before the models are checked
-    print(tagged("ready", f"http://{here}:{a.port}/v1  openai+anthropic  stats http://{here}:{a.port}/"
+    print(tagged("ready", f"http://{here}:{a.port}/v1  openai+anthropic"
                  + (" api-key=on" if shared.api_key else "")), flush=True)
     if a.host not in LOOPBACK_NAMES:
         # reachable from other devices: print the addresses
@@ -757,8 +738,6 @@ def main() -> int:
                 router.preload(first)                   # the first entry; a failed load leaves the others servable
             else:
                 first.start_load()                      # the page and the API are up; requests wait for the load
-        if a.open:
-            open_when_ready(router.front, f"http://{here}:{a.port}/", now=bool(a.mock_engine or a.lazy))
 
     def refuse(index: int, why: str) -> None:
         name = registry.slots[index].name
