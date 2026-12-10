@@ -5,11 +5,14 @@
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/core/diag.hpp"
 #include "smem_opt_in.cuh"
 
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <mutex>
+#include <unordered_map>
 #include <cfloat>
 #include <cstdio>
 #include <cstdlib>
@@ -1140,6 +1143,216 @@ void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, i
 }
 
 namespace {
+
+// ---- the decode top-k split over P CTAs a query (grid (P, nq), one cooperative launch, no thread-block cluster).
+// One CTA a query scans every block of a long context on one SM while the rest of the GPU idles.  Here CTA p takes the
+// contiguous blocks of partition p; each radix pass adds its partition's histogram into the query's global one, a
+// barrier among the query's CTAs follows, and every CTA then picks the digit from the same sums (integer adds, in
+// any order), so the threshold is block_topk_kernel's.  The emit takes the partitions in order, each partition's
+// warps as block_topk_wide_kernel's (rows of 32 consecutive blocks), and hands the tied cells out lowest index
+// first: the same ids in the same order.  The query's words reset themselves (the barrier's count, each pass's
+// histogram once every CTA has read it), so they are zero for the next call on the same stream.
+constexpr int TP_T = 256;
+constexpr int TP_MAXP = 16;
+constexpr int TP_POOL = 8;                  // one set of words per issuing stream
+constexpr int64_t TP_MIN_BLOCKS = 8192;     // contexts past ~32K cells
+struct TpQuery {
+    int hist[4][256];
+    unsigned arr, gen;
+    int gt[TP_MAXP], eq[TP_MAXP];
+};
+__device__ TpQuery g_tp[TP_POOL][CL_MAXQ];
+
+// every CTA of query q's partitions, past their writes
+__device__ __forceinline__ void tp_barrier(TpQuery& w, unsigned n) {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        volatile unsigned* gen = &w.gen;
+        const unsigned g0 = *gen;           // cannot move before this CTA arrives
+        __threadfence();
+        if (atomicAdd(&w.arr, 1u) == n - 1u) {
+            w.arr = 0u;
+            __threadfence();
+            atomicAdd(&w.gen, 1u);
+        } else {
+            while (*gen == g0) __nanosleep(32);
+        }
+        __threadfence();
+    }
+    __syncthreads();
+}
+
+__global__ void __launch_bounds__(TP_T) block_topk_part_kernel(const float* __restrict__ scores,
+                                                               const int32_t* __restrict__ steps, int64_t max_blocks,
+                                                               int64_t cap, int32_t* __restrict__ ids, int pool) {
+    __shared__ int hist[TP_T / 32][256];
+    __shared__ int s_gt[TP_T / 32], s_eq[TP_T / 32];
+    __shared__ int s_digit, s_above;
+    const int p = blockIdx.x, P = gridDim.x;
+    const int64_t qi = blockIdx.y;
+    TpQuery& wq = g_tp[pool][qi];
+    const int32_t* st = steps + qi * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    int32_t* out = ids + qi * cap;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    if (n_kv <= width) {                               // the identity, split over the partitions
+        for (int64_t j = (int64_t) p * TP_T + t; j < n_kv; j += (int64_t) P * TP_T) out[j] = (int32_t) j;
+        return;
+    }
+    const float* sc = scores + qi * max_blocks;
+    const int64_t nb = n_bid + 1;
+    const int64_t pb = (nb + P - 1) / P;
+    const int64_t pb0 = (int64_t) p * pb < nb ? (int64_t) p * pb : nb;
+    const int64_t pb1 = pb0 + pb < nb ? pb0 + pb : nb;
+    auto weight = [&](int64_t b) -> int { return b < n_bid ? R : (int) (n_kv - n_bid * R); };
+    uint32_t prefix = 0;
+    int above = 0;
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - 8 * pass;
+        for (int i = lane; i < 256; i += 32) hist[warp][i] = 0;
+        __syncwarp();
+        const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
+        for (int64_t b = pb0 + t; b < pb1; b += TP_T) {
+            const int w = weight(b);
+            if (w == 0) continue;
+            const uint32_t k = order_key(sc[b]);
+            if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[warp][(k >> shift) & 255], w);
+        }
+        __syncthreads();
+        if (t < 256) {                                 // the partition's histogram into the query's
+            int sum = 0;
+            for (int w2 = 0; w2 < TP_T / 32; ++w2) sum += hist[w2][t];
+            if (sum != 0) atomicAdd(&wq.hist[pass][t], sum);
+        }
+        tp_barrier(wq, (unsigned) P);
+        if (t < 256) hist[0][t] = __ldcg(&wq.hist[pass][t]);
+        __syncthreads();
+        if (warp == 0) choose_topk_digit(hist[0], width, above, s_digit, s_above);
+        __syncthreads();
+        prefix |= (uint32_t) s_digit << shift;
+        above = s_above;
+        if (pass > 0 && p == 0 && t < 256) wq.hist[pass - 1][t] = 0;   // every CTA read it before this barrier
+        __syncthreads();
+    }
+    const uint32_t thr = prefix;
+    const int eq_budget = (int) (width - above);
+    const int64_t per = (pb1 - pb0 + TP_T - 1) / TP_T;   // rows of 32 blocks per warp
+    const int64_t w0 = pb0 + (int64_t) warp * 32 * per;
+    const int64_t wend = w0 + 32 * per < pb1 ? w0 + 32 * per : pb1;
+    int gt = 0, eq = 0;
+    for (int64_t b = w0 + lane; b < wend; b += 32) {
+        const int w = weight(b);
+        if (w == 0) continue;
+        const uint32_t k = order_key(sc[b]);
+        if (k > thr) gt += w;
+        else if (k == thr) eq += w;
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        gt += __shfl_xor_sync(0xffffffffu, gt, o);
+        eq += __shfl_xor_sync(0xffffffffu, eq, o);
+    }
+    if (lane == 0) { s_gt[warp] = gt; s_eq[warp] = eq; }
+    __syncthreads();
+    if (t == 0) {
+        int g = 0, e = 0;
+        for (int w2 = 0; w2 < TP_T / 32; ++w2) { g += s_gt[w2]; e += s_eq[w2]; }
+        wq.gt[p] = g;
+        wq.eq[p] = e;
+    }
+    tp_barrier(wq, (unsigned) P);
+    if (p == 0 && t < 256) wq.hist[3][t] = 0;
+    if (t == 0) {   // the partitions before this one, then this partition's warps: selected cells and tied cells before
+        int eb = 0, sb = 0;
+        for (int p2 = 0; p2 < p; ++p2) {
+            const int g2 = __ldcg(&wq.gt[p2]), e2 = __ldcg(&wq.eq[p2]);
+            const int take = eq_budget - eb < 0 ? 0 : (eq_budget - eb > e2 ? e2 : eq_budget - eb);
+            sb += g2 + take;
+            eb += e2;
+        }
+        for (int w2 = 0; w2 < TP_T / 32; ++w2) {
+            const int g2 = s_gt[w2], e2 = s_eq[w2];
+            const int take = eq_budget - eb < 0 ? 0 : (eq_budget - eb > e2 ? e2 : eq_budget - eb);
+            s_gt[w2] = sb;
+            s_eq[w2] = eb;
+            sb += g2 + take;
+            eb += e2;
+        }
+    }
+    __syncthreads();
+    int run_sel = s_gt[warp], run_eq = s_eq[warp];
+    for (int64_t r0 = w0; r0 < wend; r0 += 32) {
+        const int64_t b = r0 + lane;
+        const int w = b < wend ? weight(b) : 0;
+        const uint32_t k = w ? order_key(sc[b]) : 0u;
+        const int my_gt = (w && k > thr) ? w : 0, my_eq = (w && k == thr) ? w : 0;
+        if (__ballot_sync(0xffffffffu, (my_gt | my_eq) != 0) == 0u) continue;
+        int pe = my_eq;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, pe, o);
+            if (lane >= o) pe += y;
+        }
+        const int left = eq_budget - (run_eq + pe - my_eq);
+        const int take = left < 0 ? 0 : (left > my_eq ? my_eq : left);
+        const int my_sel = my_gt + take;
+        int ps = my_sel;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, ps, o);
+            if (lane >= o) ps += y;
+        }
+        int32_t* dst = out + run_sel + ps - my_sel;
+        for (int c = 0; c < my_sel; ++c) dst[c] = (int32_t) (b * R + c);
+        run_eq += __shfl_sync(0xffffffffu, pe, 31);
+        run_sel += __shfl_sync(0xffffffffu, ps, 31);
+    }
+}
+
+// --exp topk_part=1: decode calls (nq <= CL_MAXQ) past TP_MIN_BLOCKS blocks take block_topk_part_kernel; false when
+// they do not (the gate off, too few blocks, no stream slot, a grid that is not resident at once)
+bool topk_part_launch(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                      int32_t* ids, void* stream) {
+    static const bool on = [] {
+        const bool b = basalt::core::exp_flag("topk_part") == 1.0;
+        if (b) basalt::log::info("basalt", "decode top-k split over the SMs (--exp topk_part)");
+        return b;
+    }();
+    if (!on || nq < 1 || nq > CL_MAXQ || max_blocks < TP_MIN_BLOCKS) return false;
+    int pool = -1;
+    {
+        static std::mutex mu;
+        static std::unordered_map<void*, int> slots;
+        std::lock_guard<std::mutex> lk(mu);
+        const auto it = slots.find(stream);
+        if (it != slots.end()) pool = it->second;
+        else if ((int) slots.size() < TP_POOL) slots.emplace(stream, pool = (int) slots.size());
+    }
+    if (pool < 0) return false;
+    int P = (int) ((max_blocks + 4095) / 4096);
+    P = P < 2 ? 2 : (P > TP_MAXP ? TP_MAXP : P);
+    static int resident = -1;
+    if (resident < 0) {
+        int dev = 0, sms = 0, per_sm = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, block_topk_part_kernel, TP_T, 0) != cudaSuccess) per_sm = 0;
+        resident = per_sm * sms;
+    }
+    if ((int64_t) P * nq > resident) return false;
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3((unsigned) P, (unsigned) nq);
+    cfg.blockDim = dim3(TP_T);
+    cfg.stream = (cudaStream_t) stream;
+    cudaLaunchAttribute at[1];
+    at[0].id = cudaLaunchAttributeCooperative;
+    at[0].val.cooperative = 1;
+    cfg.attrs = at;
+    cfg.numAttrs = 1;
+    const cudaError_t e = cudaLaunchKernelEx(&cfg, block_topk_part_kernel, scores, steps, max_blocks, cap, ids, pool);
+    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_topk part: %s", cudaGetErrorString(e)); std::exit(1); }
+    return true;
+}
 bool topk_cluster_launch(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                          const QsaShapes& s, int32_t* ids, void* stream) {
     if (nq <= 0) return true;
@@ -1227,6 +1440,8 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     if (nq <= 0) return;
     // a cluster of CL_N CTAs per query for the calls of a few queries (decode windows); the same ids
     if (nq <= CL_MAXQ && qsa_block_topk_cluster(scores, steps, nq, max_blocks, cap, s, ids, stream)) return;
+    // or split over the SMs without a cluster; the same ids
+    if (s.idx_block == R && topk_part_launch(scores, steps, nq, max_blocks, cap, ids, stream)) return;
     const int64_t reach = max_blocks;
     const int64_t fit = (int64_t) TK_T * TK_PER;
     constexpr int64_t kWideMinBlocks = 4608;   // a prompt batch below ~18K cells is faster on the reference kernel
