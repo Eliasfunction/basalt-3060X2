@@ -191,6 +191,8 @@ public:
     /// True when `PleIoOptions::lock` was asked for and the whole table was locked (false: pages only pre-touched).
     bool locked() const;
     uint64_t rows() const;
+    /// Bytes per row as stored (the table is rows() * row_bytes()).
+    uint64_t row_bytes() const;
     /// Values per row (the table's ne0: n_embd / 16, 160 for Flash-Next); a gathered token is 16 rows of it.
     int head_dim() const;
     /// "IQ4_NL", "Q5_0", "Q5_1", "Q8_0" or "BF16".

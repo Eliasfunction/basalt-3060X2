@@ -345,6 +345,7 @@ const char* PleTable::format() const {
 }
 PleIo PleTable::mode() const { return impl_->mode; }
 uint64_t PleTable::rows() const { return impl_->n_rows; }
+uint64_t PleTable::row_bytes() const { return (uint64_t) impl_->rb; }
 int PleTable::head_dim() const { return impl_->hd; }
 uint64_t PleTable::bytes_read() const { return impl_->bytes_read; }
 

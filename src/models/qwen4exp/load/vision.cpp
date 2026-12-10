@@ -1,6 +1,24 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/vision_geometry.hpp"
 #include "context.hpp"
+#include "basalt/platform/memory.hpp"
+#include "basalt/log.hpp"
+
+namespace {
+// --ple-io auto: the table is locked in RAM when the host (and the container's memory limit) keeps this much free
+// beside it for the rest of the start (pinned buffers, the experts' RAM homes, the server); else it is read from the SSD
+constexpr uint64_t kPleRamHeadroom = 8ull << 30;
+
+bool ple_ram_fits(uint64_t table_bytes) {
+    basalt::platform::HostMemory hm;
+    const bool known = basalt::platform::host_available_memory(hm);
+    const uint64_t avail = known ? hm.available : 0;   // the tighter of the host and its memory cgroup
+    const bool fits = known && avail >= table_bytes + kPleRamHeadroom;
+    basalt::log::info("basalt generate", "--ple-io auto: table %.1f GiB, %.1f GiB available -> %s", (double) table_bytes / (1ull << 30),
+                      (double) avail / (1ull << 30), fits ? "locked in RAM" : "read from the SSD");
+    return fits;
+}
+}  // namespace
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -57,6 +75,13 @@ int vision(Context& context) {
         }
         if (!ple_table.open(o.model, err, pio)) {
             return fatal_start_error(err);
+        }
+        if (o.ple_io == "auto" && ple_ram_fits(ple_table.rows() * ple_table.row_bytes())) {   // reopened locked
+            ple_table.close();
+            pio.mode = basalt::kernels::PleIo::Mmap;
+            pio.lock = true;
+            pio.keepalive_ms = 0;
+            if (!ple_table.open(o.model, err, pio)) return fatal_start_error(err);
         }
         // a token's sixteen rows are one hidden-wide vector: the table's row width is the model's (n_embd / 16)
         if ((int64_t) ple_table.head_dim() * basalt::kernels::PLE_N_HEADS != g.n_embd) {
