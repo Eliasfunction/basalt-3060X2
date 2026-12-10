@@ -190,14 +190,9 @@ Flow Request::restore() {
             }
     parked = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
 
-    in_tokens = parked.tokens;   // where the incoming image continues: the RAM tier's match or the disk's
+    in_tokens = parked.tokens;   // where the incoming image continues: the RAM tier's match
     in_live = parked.live;
-    // the disk tier, when it holds a longer start than every other source: read back cut at its match, after the
-    // RAM guard's wait below (the read takes RAM)
-    on_disk = runtime_.disk.enabled() ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, want_cvec)
-                       : basalt::core::ConversationStore::Match{};
-    from_disk = on_disk.tokens > std::max({resume, slot_tokens, parked.tokens});
-    if (!from_disk && parked.tokens > std::max(resume, slot_tokens)) incoming.emplace(runtime_.conversations->take(parked.index));
+    if (parked.tokens > std::max(resume, slot_tokens)) incoming.emplace(runtime_.conversations->take(parked.index));
     // RAM below the guard's floor (another program's peak): shed (after the conversation this request
     // continues is taken out of the cache), then let it come back before the request starts; a STOP ends the
     // wait, and the request then ends as cancelled.  A request that only continues the live conversation by a
@@ -214,7 +209,7 @@ Flow Request::restore() {
             basalt::log::info("basalt serve", "RAM low (%llu MiB free < %llu MiB guard), as through the last wait: "
                               "the request starts without waiting", (unsigned long long) (avail >> 20),
                               (unsigned long long) (floor >> 20));
-        } else if (!basalt::platform::ram_continues_live(from_live && !incoming && !from_disk && slot_source < 0,
+        } else if (!basalt::platform::ram_continues_live(from_live && !incoming && slot_source < 0,
                                                           n - resume)) {
             uint64_t avail = 0, floor = 0;
             (void) basalt::platform::ram_guard_level(&avail, &floor);
@@ -257,35 +252,6 @@ Flow Request::restore() {
                                   waited() / 1000.0, (unsigned long long) (avail >> 20), (unsigned long long) (floor >> 20));
             }
             basalt::core::progress_at("request");
-        }
-    }
-    if (from_disk) {
-        const uint64_t need = runtime_.disk.load_bytes(on_disk);
-        const uint64_t floor = std::max<uint64_t>((uint64_t) runtime_.o.conversation_cache_min_free_mib << 20, runtime_.disk_floor);
-        const auto t0 = Clock::now();
-        basalt::core::SavedConversation image;
-        std::string de;
-        if (basalt::core::Admission why; !runtime_.capture_admit(need, floor, &why)) {
-            basalt::log::warn("basalt serve", "conversation cache: %lld tokens on disk not read: %s",
-                              (long long) on_disk.tokens, basalt::core::conversation_refusal(why).c_str());
-        } else if (!runtime_.disk.load(on_disk, image, de)) {
-            basalt::log::warn("basalt serve", "conversation cache: reading from disk failed (%s); the file is "
-                              "dropped", de.c_str());
-        } else {
-            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-            basalt::log::info("basalt serve", "conversation cache: read %lld tokens from disk in %.1f ms "
-                              "(%.2f GB of state)", (long long) on_disk.tokens, ms, (double) image.bytes() / 1e9);
-            incoming.emplace(std::move(image));
-            in_tokens = on_disk.tokens;
-            in_live = true;
-        }
-        if (!incoming) {   // not read: the RAM tier's match, when the shed left one
-            const auto again = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
-            if (again.tokens > std::max(resume, slot_tokens)) {
-                incoming.emplace(runtime_.conversations->take(again.index));
-                in_tokens = again.tokens;
-                in_live = again.live;
-            }
         }
     }
     if (incoming) slot_source = -1;

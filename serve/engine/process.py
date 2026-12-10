@@ -84,7 +84,6 @@ PP_SLACK = 3.0
 # says nothing for this long is ended, and the next request starts it again.
 ENGINE_READY_S = 900.0
 QUIT_S = 20.0            # an engine's time to end after QUIT
-QUIT_DISK_S = 300.0      # ... with a disk tier: it writes the conversations it holds first
 
 
 def conversation_facts(line: str) -> dict:
@@ -298,7 +297,7 @@ class ProcessEngine:
                  env: dict | None = None, lazy: bool = False):
         self.spawn = (engine_bin, list(args), cwd, log, env)   # to start it again
         self.model_path = flag_value(args, "--model") or ""
-        self.quit_s = QUIT_DISK_S if (flag_value(args, "--conversation-cache-disk-mib") or "0") != "0" else QUIT_S
+        self.quit_s = QUIT_S
         self.log_path = log
         if "slot_cv" not in self.__dict__:               # restart() wakes waiters even when the start failed
             self.slot_cv = threading.Condition()

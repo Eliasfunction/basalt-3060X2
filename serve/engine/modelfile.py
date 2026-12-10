@@ -32,15 +32,6 @@ def cache_dir(mf: ModelFile) -> Path:
     return cache_root() / mf.sections["meta"][2].hex()[:16]
 
 
-def with_conversation_dir(words: list[str], cdir: Path) -> list[str]:
-    """`words` plus the default conversation directory (inside the model cache folder `cdir`) when the disk budget
-    is above zero and no directory is named."""
-    budget = flag_value(words, "--conversation-cache-disk-mib")
-    if budget and budget.isdigit() and int(budget) > 0 and not flag_value(words, "--conversation-cache-dir"):
-        return words + ["--conversation-cache-dir", str(cdir / "conversations")]
-    return words
-
-
 def _short(v):
     """A GGUF float32 as the shortest decimal that is the same float32 (0.949999988079071 -> 0.95)."""
     if not isinstance(v, float):
@@ -101,7 +92,7 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
     meta = json.loads(mf.read("meta"))
     path = os.path.abspath(path)
     cdir = cache_dir(mf)
-    words = with_conversation_dir(list(spec.engine_words), cdir)
+    words = list(spec.engine_words)
     args = ["--model", path]   # settings come from the engine defaults and the server
     args += words
     cdir.mkdir(parents=True, exist_ok=True)

@@ -161,11 +161,6 @@ struct CommonOptions {
     int conversation_cache_slots = 4;
     int64_t conversation_cache_min_free_mib = 2560;
     int conversation_cache_min_tokens = 0;   ///< --serve: park only conversations of at least N tokens (0 = park every one)
-    /// --serve: the folder of the disk tier (the server names one inside the model cache folder): a conversation
-    /// that leaves the session or the RAM cache, and every one the process holds when it ends, is written there and
-    /// read back when a prompt starts with it, after a restart too (conversation_store.hpp)
-    std::string conversation_cache_dir;
-    int64_t conversation_cache_disk_mib = 0;   ///< byte budget of the disk tier, least recently used first; above 0 turns it on
     /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
     /// prompt, which every chat of the same client shares - when that is at least N tokens (0 = never)
     int64_t prompt_cache_root = 2048;

@@ -165,7 +165,7 @@ def pool_plans(engine_bin, model, gpu, words) -> list[dict]:
 
 
 def replica_configs(cfg: dict) -> list[dict]:
-    """Give each replica its own CUDA view, engine log and disk conversation cache."""
+    """Give each replica its own CUDA view and engine log."""
     if "pool_plans" not in cfg:
         return [cfg]
     replicas = []
@@ -174,9 +174,6 @@ def replica_configs(cfg: dict) -> list[dict]:
         suffix = f"gpu-{card['smi'] if card['smi'] >= 0 else card['visible']}"
         log = Path(cfg["log"])
         args = cfg["args"] + ["--gpu", "0"]
-        where = flag_value(args, "--conversation-cache-dir")
-        if where:
-            args += ["--conversation-cache-dir", str(Path(where) / suffix)]
         replicas.append({**cfg, "gpu": plan["devices"], "gpu_smi": [card["smi"]], "args": args,
                          "log": str(log.with_stem(f"{log.stem}-{suffix}")),
                          "start_lines": plan.get("notes") or [],
@@ -451,10 +448,6 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         if gbnf_grammar and not has_grammar:
             print(tagged("warning", "--gbnf-grammar is on but this engine has no --grammar; a grammar request gets a 400"),
                   flush=True)
-        cdir = flag_value(engine_args(cfg), "--conversation-cache-dir")
-        cmib = flag_value(engine_args(cfg), "--conversation-cache-disk-mib") or "0"
-        if cdir and cmib != "0" and a.debug:
-            print(tagged("disk", f"conversations={cdir} disk-mib={cmib}"), flush=True)
         # --debug turns the engine's decode-gap warnings and flight recorder on, unless the model's args carry one
         margs = engine_args(cfg)
         gwarn_words = debug_gap_words(a.debug, known, margs) + debug_trace_words(a.debug, known, margs)
@@ -507,16 +500,9 @@ def check_models(services: list[Service], pools: dict[Service, list[Service]] | 
     last of the models given, the one that clashes with those before it."""
     pools = pools or {}
     seen: dict[str, Service] = {}
-    folders: dict[str, str] = {}
     for svc in services:
         if seen.setdefault(svc.model, svc) is not svc:
             raise ModelError(f"--config: {svc.model!r} names two models: give each its own alias")
-        for replica in pools.get(svc, [svc]):
-            args = getattr(replica.engine, "spawn", (None, []))[1]
-            where = flag_value(args, "--conversation-cache-dir")
-            if where and (flag_value(args, "--conversation-cache-disk-mib") or "0") != "0" and \
-                    folders.setdefault(where, svc.model) != svc.model:
-                raise ModelError(f"--config: {svc.model} and {folders[where]} share the conversation folder {where}: give each its own")
 
 
 RAM_FLOOR_BEAT_MIB = 1024    # kept free above the engines' own RAM reserve while models are parked

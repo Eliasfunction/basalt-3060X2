@@ -325,8 +325,8 @@ def engine_groups(words: list[str]) -> list[list[str]]:
 
 
 # flag -> the console's name; a -mib or -gib flag's unit follows its value
-ENGINE_NAMES = {"max-context": "ctx", "pool-workers": "pool", "conversation-cache-disk-mib": "disk-cache",
-                "conversation-cache-mib": "ram-cache", "vram-reserve-mib": "reserve"}
+ENGINE_NAMES = {"max-context": "ctx", "pool-workers": "pool", "conversation-cache-mib": "ram-cache",
+                "vram-reserve-mib": "reserve"}
 UNIT_SUFFIXES = {"-mib": "MiB", "-gib": "GiB"}
 
 
@@ -347,7 +347,7 @@ def start_items(file_words: list[str], cli_words: list[str], grammar: tuple[bool
     last = {g[0]: i for i, g in enumerate(groups)}
     items = []
     for i, g in enumerate(groups):
-        if last[g[0]] != i or (g[0] == "--conversation-cache-dir" and not debug):
+        if last[g[0]] != i:
             continue
         items.append(engine_item(g))
     if grammar is not None:

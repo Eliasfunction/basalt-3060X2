@@ -8,7 +8,6 @@
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/conversation_memory.hpp"
-#include "basalt/core/conversation_store.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/logit_bias.hpp"
@@ -276,14 +275,6 @@ public:
     bool cvec_cached{};
     std::optional<basalt::core::ConversationCache> conversations;
     basalt::core::RefusalEpisodes parking_refusals;
-    // the disk tier under it (--conversation-cache-dir): what leaves the session or the RAM cache is written there,
-    // and a prompt that starts with a stored conversation reads it back, after a restart too
-    basalt::core::ConversationStore disk{};
-    virtual int64_t disk_min_tokens() const = 0;
-    static constexpr int64_t kDiskStaleTokens = 4096;   // a stored copy this close to the chain's end is kept
-    static constexpr uint64_t kDiskQueueCap = 4ull << 30;   // images waiting for the writer, in RAM
-    uint64_t disk_floor{};
-    bool disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec);
     int64_t pp_total{};
     int64_t pp_from{};
     int64_t pp_next_check{};

@@ -99,8 +99,6 @@ protected:
     std::optional<basalt::core::SavedConversation> incoming{};
     int64_t in_tokens{};
     bool in_live{};
-    basalt::core::ConversationStore::Match on_disk{};
-    bool from_disk{};
     Clock::time_point restore_t0{};
     int64_t read_from{};
 
