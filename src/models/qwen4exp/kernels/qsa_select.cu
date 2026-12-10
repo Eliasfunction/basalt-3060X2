@@ -5,7 +5,6 @@
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/kernels/pdl.hpp"
-#include "basalt/core/diag.hpp"
 #include "smem_opt_in.cuh"
 
 #include <cuda_runtime.h>
@@ -1309,16 +1308,11 @@ __global__ void __launch_bounds__(TP_T) block_topk_part_kernel(const float* __re
     }
 }
 
-// --exp topk_part=1: decode calls (nq <= CL_MAXQ) past TP_MIN_BLOCKS blocks take block_topk_part_kernel; false when
-// they do not (the gate off, too few blocks, no stream slot, a grid that is not resident at once)
+// Calls of a few queries (nq <= CL_MAXQ) past TP_MIN_BLOCKS blocks take block_topk_part_kernel; false when they do not
+// (too few blocks, no stream slot, a grid that is not resident at once)
 bool topk_part_launch(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                       int32_t* ids, void* stream) {
-    static const bool on = [] {
-        const bool b = basalt::core::exp_flag("topk_part") == 1.0;
-        if (b) basalt::log::info("basalt", "decode top-k split over the SMs (--exp topk_part)");
-        return b;
-    }();
-    if (!on || nq < 1 || nq > CL_MAXQ || max_blocks < TP_MIN_BLOCKS) return false;
+    if (nq < 1 || nq > CL_MAXQ || max_blocks < TP_MIN_BLOCKS) return false;
     int pool = -1;
     {
         static std::mutex mu;
