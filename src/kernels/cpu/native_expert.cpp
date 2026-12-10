@@ -5,11 +5,7 @@
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/iq_avx512.hpp"
 #include "basalt/kernels/cpu/iq_avx2.hpp"
-#include "basalt/kernels/cpu/iq1_avx2.hpp"
 #include "basalt/kernels/cpu/kq_avx2.hpp"
-#include "basalt/kernels/cpu/nvfp4_avx512.hpp"
-#include "basalt/kernels/cpu/nvfp4_avx2.hpp"
-#include "basalt/kernels/cpu/mxfp4_avx2.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
 #include "basalt/log.hpp"
@@ -131,26 +127,6 @@ void gu_rows_iq_exact_256(const NativeFmt& f, const uint8_t* blob, const void* c
                 for (int r = a; r < b; ++r) ff[t0 + t][r] = swiglu(glu, ff[t0 + t][r], ub[t][r - a]);
         }
         t0 += m;
-    }
-}
-
-void gu_rows_iq1_256(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
-                     int r0, int r1) {
-    const SwiGlu glu = glu_of(f);
-    constexpr int kTile = 64, kTok = 8;
-    float ub[kTok][kTile];
-    for (int t0 = 0; t0 < nt; t0 += kTok) {
-        const int m = nt - t0 < kTok ? nt - t0 : kTok;
-        for (int a = r0; a < r1; a += kTile) {
-            const int b = a + kTile < r1 ? a + kTile : r1;
-            float* up[kTok];
-            for (int t = 0; t < m; ++t) up[t] = ub[t];
-            iq1_256_rows(f.gu_type, blob, f.gu_row, (int) f.n_embd, act + t0, m, ff + t0, a, b);
-            iq1_256_rows(f.up_type, blob + f.up_off + (size_t) a * f.up_row, f.up_row, (int) f.n_embd, act + t0, m, up,
-                         0, b - a);
-            for (int t = 0; t < m; ++t)
-                for (int r = a; r < b; ++r) ff[t0 + t][r] = swiglu(glu, ff[t0 + t][r], ub[t][r - a]);
-        }
     }
 }
 
@@ -355,11 +331,6 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             gu_rows_kq(f, blob, act, nt, ff, r0, r1);
             return;
         }
-        if (!avx512 && avx2 && f.tail == 0 && nt >= 2 && iq1_256_supported(f.gu_type) &&
-            iq1_256_supported(f.up_type) && iq1_256_fits((int) f.n_embd)) {
-            gu_rows_iq1_256(f, blob, act, nt, ff, r0, r1);
-            return;
-        }
         gu_rows_ggml(f, blob, act, nt, ff, r0, r1, 1.f, 1.f);
         return;
     }
@@ -382,10 +353,6 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         gu_rows_kq(f, blob, act, nt, ff, r0, r1);
         return;
     }
-    if (!avx512 && avx2 && f.tail == 0 && nt >= 2 && iq1_256_supported(f.gu_type) && iq1_256_fits((int) f.n_embd)) {
-        gu_rows_iq1_256(f, blob, act, nt, ff, r0, r1);
-        return;
-    }
     if (f.gu_type == GGML_TYPE_MXFP8 && f.up_type == GGML_TYPE_MXFP8 && f.n_ff <= kNativeMaxFF) {
         mx8_gu_rows(f, blob, act, nt, ff, r0, r1);
         return;
@@ -405,22 +372,6 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         nt >= 2 || f.gu_type == GGML_TYPE_IQ1_M || f.gu_type == GGML_TYPE_IQ2_XXS || f.gu_type == GGML_TYPE_IQ2_XS;
     if (avx512 && !soft && !f.gelu && iq_exact_512_supported(f.gu_type) && exact_gu_nt && iq1s_512_fits(n)) {
         iq_exact_512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, n, sg, su, f.tail != 0, f.swiglu_limit, act, nt, ff, r0, r1);
-        return;
-    }
-    static const bool avx512_vnni = cpu_avx512_vnni_ok();
-    // NVFP4 on AVX-512 VNNI (Cascade Lake+ without VBMI): bitwise equal per token to the ggml dot.
-    if (avx512_vnni && f.gu_type == GGML_TYPE_NVFP4 && nvfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
-        nvfp4_512_gu_rows(blob, f.gu_row, f.up_off, n, sg, su, glu_of(f), act, nt, ff, r0, r1);
-        return;
-    }
-    // The same on AVX2 CPUs, bitwise equal per token to the AVX2 ggml dot.
-    if (!avx512_vnni && avx2 && f.gu_type == GGML_TYPE_NVFP4 && nvfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
-        nvfp4_256_gu_rows(blob, f.gu_row, f.up_off, n, sg, su, glu_of(f), act, nt, ff, r0, r1);
-        return;
-    }
-    // MXFP4 multi-token AVX2 / AVX-VNNI kernel (bitwise equal per token to ggml_vec_dot_mxfp4_q8_0, incl. SiTU-GLU).
-    if (avx2 && f.gu_type == GGML_TYPE_MXFP4 && mxfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
-        mxfp4_256_gu_rows(blob, f.gu_row, f.up_off, n, glu_of(f), act, nt, ff, r0, r1);
         return;
     }
     gu_rows_ggml(f, blob, act, nt, ff, r0, r1, sg, su);
@@ -449,23 +400,6 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     const ggml_vec_dot_t dot = traits(f.d_type)->vec_dot;
     float sd = 1.f;
     if (f.tail) std::memcpy(&sd, blob + f.bytes - f.tail + 8, 4);
-    if (!avx512 && avx2 && !f.tail && nt >= 2 && iq1_256_supported(f.d_type) && iq1_256_fits(n)) {
-        iq1_256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
-        return;
-    }
-    static const bool avx512_vnni = cpu_avx512_vnni_ok();
-    if (avx512_vnni && f.d_type == GGML_TYPE_NVFP4 && nvfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
-        nvfp4_512_down_rows(blob + f.down_off, f.d_row, n, sd, hq, nt, out, r0, r1);
-        return;
-    }
-    if (!avx512_vnni && avx2 && f.d_type == GGML_TYPE_NVFP4 && nvfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
-        nvfp4_256_down_rows(blob + f.down_off, f.d_row, n, sd, hq, nt, out, r0, r1);
-        return;
-    }
-    if (avx2 && f.d_type == GGML_TYPE_MXFP4 && mxfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
-        mxfp4_256_down_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
-        return;
-    }
     if (avx512 && f.d_type == GGML_TYPE_IQ1_S && !f.tail && iq1s_512_fits(n)) {
         iq1s_512_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
