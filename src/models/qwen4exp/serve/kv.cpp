@@ -368,7 +368,8 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
                 std::to_string(std::max<int64_t>(left, 0) >> 20) + " MiB left above the reserve and the window graphs' room, " +
                 "the expert cache at " + std::to_string(xcache.slots()) + " slots, its floor " +
                 std::to_string(cache_floor_slots()) + ")";
-            basalt::log::warn("basalt serve", "%s", e.c_str());
+            // said once per reason: a slot that waits for room asks again every round
+            if (static std::string said; said != e) { basalt::log::warn("basalt serve", "%s", e.c_str()); said = e; }
             return false;
         }
         basalt::log::info("basalt serve", "elastic KV: %lld MiB short after the shrink: the expert cache gives that too",
