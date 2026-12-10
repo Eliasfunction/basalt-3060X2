@@ -51,7 +51,6 @@ protected:
     /// that continues in a new run (a batch slot, the solo path again) draws what it would have drawn without the move.
     int64_t reply_drawn() const { return req_reply > 0 && req_reply < n ? n - req_reply : 0; }
     std::string req_grammar_text{};   // grammar=<compact ASCII JSON, spaces as \u0020>: the request's grammar (--grammar on)
-    int req_cvec{};
     float req_relax{};
     int req_ppl{};
     int req_ppl_t{};
@@ -73,7 +72,6 @@ protected:
     bool bad{};
     std::vector<int32_t> ids32{};
     Clock::time_point r0{};
-    bool want_cvec{};
     int slot_b{};
     bool in_slot{};
     bool slot_swapped{};
@@ -186,8 +184,6 @@ protected:
     /// A template whose turn token opens the user's turn: the turn's checkpoint sits before the prompt's last token.
     virtual bool turn_checkpoint_at_last_token() const { return false; }
     // ---- restoring a conversation: what it does to the model's sessions.  Per request.
-    virtual bool cvec_wanted() const { return true; }
-    virtual void set_cvec() {}
     virtual void select_view() {}
     virtual bool slot_draft_in(int) { return true; }
     virtual void drop_stale_reuse() {}

@@ -13,7 +13,6 @@
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/gr.hpp"
@@ -48,9 +47,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         wi[h] = need(v, (std::string(pfx[h]) + "inject.weight").c_str(), err);
         if (!wn[h] || !wd[h] || !wu[h] || !wi[h]) return false;
     }
-    // the previous layer's FFN write, folded into this layer's first read (a control vector after it has
-    // already applied it)
-    bool pending = l > 0 && !cvec().covers(l - 1);
+    // the previous layer's FFN write, folded into this layer's first read
+    bool pending = l > 0;
     if (l == 1 && ple_on) {
         if (!ple_side) {
             if (v_.lb_ == 1) {

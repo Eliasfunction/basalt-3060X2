@@ -10,7 +10,6 @@
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/models/qwen4exp/kernels/native_moe.hpp"
 #include "basalt/kernels/elementwise.hpp"
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/gr.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
@@ -216,18 +215,11 @@ bool Verifier::WindowRecorder::post(int64_t l) {
     return layer_tail(l);
 }
 
-// the layer's output is written (the last layer's, when the head does not fuse it) and a control vector applied
+// the layer's output is written (the last layer's, when the head does not fuse it)
 bool Verifier::WindowRecorder::layer_tail(int64_t l) {
     using namespace basalt::kernels;
-    const int n = T;
-    if (l == g.n_layers - 1) {
-        if (!fuse_head_gr) {
-            for (int t = 0; t < T; ++t) gr_write(Rt(t), v_.bo_ + t * N, v_.inj2_ + t * HC, gs, Rt(t), cs);
-            if (cvec().covers(l)) cvec_apply(Rt(0), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
-        }
-    } else if (cvec().covers(l)) {
-        cvec_apply(Rt(0), l, n, HC * N, v_.bo_, N, v_.inj2_, HC, true, cs);
-    }
+    if (l == g.n_layers - 1 && !fuse_head_gr)
+        for (int t = 0; t < T; ++t) gr_write(Rt(t), v_.bo_ + t * N, v_.inj2_ + t * HC, gs, Rt(t), cs);
     return true;
 }
 

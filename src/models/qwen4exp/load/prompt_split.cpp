@@ -5,7 +5,6 @@
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -34,11 +33,6 @@ int split_plan(Context& context) {
             st->tier_at = j;
             const basalt::core::OnDevice on(st->dev);
             st->link_gbps = basalt::core::probe_h2d_gbps();
-            if (!basalt::kernels::cvec_replicate(err)) {   // this stage applies the vector on its card
-                basalt::log::warn("basalt generate", "prompt split: off (CUDA%d's control vector: %s)", st->dev, err.c_str());
-                err.clear();
-                off = "the control vector's tables on a tier card";
-            }
             if (off == nullptr) pstages.push_back(std::move(st));
         }
         if (off != nullptr) {

@@ -1030,14 +1030,8 @@ class ProcessEngine:
         hf = sampling.get("hanja_filter")
         if isinstance(hf, bool):
             keys += f" hanja_filter={int(hf)}"
-        return keys + ProcessEngine.projection_key(sampling) + bias_key(sampling.get(BIAS_KEY)) \
+        return keys + bias_key(sampling.get(BIAS_KEY)) \
             + gram + gp + rk + logprobs_key(sampling.get(LOGPROBS_KEY))
-
-    @staticmethod
-    def projection_key(sampling: dict) -> str:
-        """`cvec=0|1` key for the speed-projection control vector (ignored by engines without one)."""
-        on = sampling.get("experimental_speed_projection")
-        return f" cvec={int(on)}" if isinstance(on, bool) else ""
 
     def _send(self, text: str, *, target=None):
         try:

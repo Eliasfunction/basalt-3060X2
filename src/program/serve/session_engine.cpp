@@ -251,7 +251,6 @@ public:
         std::vector<int32_t>& ids = b >= 0 ? bs[(size_t) b].ids : solo_out != nullptr ? solo_out->live : live;
         std::vector<ImgKey>& imgs = b >= 0 ? bs[(size_t) b].imgs : solo_out != nullptr ? solo_out->live_imgs : live_imgs;
         std::vector<ConvCheckpoint>& cks = b >= 0 ? bs[(size_t) b].checks : solo_out != nullptr ? solo_out->checks : checks;
-        const bool cvec = b >= 0 ? bs[(size_t) b].cvec : solo_out != nullptr ? solo_out->cvec : cvec_cached;
         const std::string who = b >= 0 ? "slot " + std::to_string(b) : std::string("the solo session");
         const auto t0 = Clock::now();
 
@@ -279,7 +278,7 @@ public:
                 basalt::core::SavedConversation image;
                 const std::vector<ConvCheckpoint> none;
                 std::string se;
-                if (!capture(image, ids, imgs, none, cvec, se)) {
+                if (!capture(image, ids, imgs, none, se)) {
                     basalt::log::warn("basalt serve", "%s's idle conversation stays in VRAM (%s)", who.c_str(), se.c_str());
                     return false;
                 }
@@ -289,7 +288,7 @@ public:
                     return false;
                 }
                 image.checkpoints = std::move(cks);
-                if (b == 0 && slot0_solo() && solo_cvec() == cvec) {
+                if (b == 0 && slot0_solo()) {
                     merge_prefix_checkpoints(
                         solo_checks(), image.checkpoints, ids, imgs,
                         [this](const std::vector<ImgKey>& m, int64_t l) { return imgs_below(m, l); },
@@ -391,7 +390,7 @@ public:
     }
     /// The session's conversation as an image: its running state and its positional state by layer.
     bool capture(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
-                 const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e) {
+                 const std::vector<ConvCheckpoint>& cks, std::string& e) {
         const int64_t positions = (int64_t) ids.size();
         image.live.ids = ids;
         image.live.imgs = imgs;
@@ -402,7 +401,6 @@ public:
         if (!r.ok() && r.status == basalt::model::Status::NotImplemented) state_refused = true;
         if (!r.ok()) { e = r.message; return false; }
         image.checkpoints = cks;
-        image.cvec = cvec;
         return true;
     }
     // The outgoing conversation leaves the session for the RAM tier.
@@ -410,7 +408,7 @@ public:
         ckd_finish();   // a turn checkpoint's state may still be on its way to the host
         if (!conversations->enabled() || !live_ok || live.empty()) return true;
         if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) return true;
-        if (const size_t dropped = conversations->drop_superseded(live, live_imgs, checks, cvec_cached))
+        if (const size_t dropped = conversations->drop_superseded(live, live_imgs, checks))
                 basalt::log::info("basalt serve", "conversation cache: dropped %zu superseded cop%s of this "
                                   "conversation; parked=%zu", dropped, dropped == 1 ? "y" : "ies", conversations->size());
         const int64_t positions = (int64_t) live.size();
@@ -421,7 +419,7 @@ public:
         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
         if (!admit_parking(estimate, floor, "parking", live.size(), estimate)) return true;
         basalt::core::SavedConversation image;
-        if (!capture(image, live, live_imgs, checks, cvec_cached, err)) {
+        if (!capture(image, live, live_imgs, checks, err)) {
             if (!state_refused) return false;
             // not a failure of the request: the conversation is read again if it comes back
             note_state_refused("parking a conversation", err);
@@ -602,7 +600,6 @@ public:
         std::vector<int32_t>& ids = b >= 0 ? bs[(size_t) b].ids : live;
         std::vector<ImgKey>& imgs = b >= 0 ? bs[(size_t) b].imgs : live_imgs;
         std::vector<ConvCheckpoint>& cks = b >= 0 ? bs[(size_t) b].checks : checks;
-        const bool cvec = b >= 0 ? bs[(size_t) b].cvec : cvec_cached;
         const std::string who = b >= 0 ? "slot " + std::to_string(b) : std::string("the solo session");
         const int active = active_;
         set_active(b >= 0 ? b : 0);
@@ -617,9 +614,9 @@ public:
         if (to_ram) {
             basalt::core::SavedConversation image;
             std::string e;
-            if (capture(image, ids, imgs, {}, cvec, e)) {
+            if (capture(image, ids, imgs, {}, e)) {
                 image.checkpoints = std::move(cks);
-                if (b == 0 && slot0_solo() && solo_cvec() == cvec) {
+                if (b == 0 && slot0_solo()) {
                     merge_prefix_checkpoints(
                         solo_checks(), image.checkpoints, ids, imgs,
                         [this](const std::vector<ImgKey>& m, int64_t l) { return imgs_below(m, l); },
@@ -1367,7 +1364,6 @@ Flow SessionRequest::read_to(int64_t to) {
         sl.partial_chunk = chunk_rows;
         sl.partial_prompt = ids32;
         sl.partial_imgs = runtime_.req_imgs;
-        sl.cvec = runtime_.cvec_cached;
         sl.imgs = runtime_.imgs_below(runtime_.req_imgs, at);
         sl.checks = runtime_.checks;
         runtime_.live = sl.ids;
@@ -1569,7 +1565,6 @@ bool SessionRequest::yield_admission() {
     sb.sfx = std::move(sfx);
     sb.ids.assign(ids32.begin(), ids32.begin() + at);
     sb.imgs = runtime_.imgs_below(runtime_.req_imgs, at);
-    sb.cvec = runtime_.cvec_cached;
     sb.cached = true;
     sb.partial = true;
     sb.partial_from0 = read_from == 0 || resumed_from0;

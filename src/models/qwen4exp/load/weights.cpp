@@ -155,15 +155,6 @@ int weights(Context& context) {
         }
         basalt::kernels::mrope_table_set(d_mrope);
     }
-    // before session_init: every graph captured from here on has the vector's kernels where it applies
-    std::string cvec_summary = "0";
-    if (!o.cvec_files.empty()) {
-        std::string ce;
-        if (!cli::load_control_vectors(o, g, cvec_summary, ce)) {
-            basalt::log::error("basalt generate", "control vector: %s", ce.c_str());
-            return 2;
-        }
-    }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
         basalt::log::error("basalt generate", "--max-context %lld cannot hold %zu prompt + %lld new tokens",
                      (long long) o.max_context, o.tokens.size(), (long long) o.max_new);
@@ -197,7 +188,6 @@ int weights(Context& context) {
     context.wt = &wt;
     context.d_mrope = &d_mrope;
     context.mrope_host = &mrope_host;
-    context.cvec_summary = &cvec_summary;
     context.ss = &ss;
     context.sbuf = &sbuf;
     context.main_stream = &main_stream;

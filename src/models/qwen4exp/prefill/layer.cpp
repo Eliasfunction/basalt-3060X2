@@ -3,7 +3,6 @@
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include <algorithm>
 #include <string>
@@ -59,11 +58,9 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             if (!moe(l, v)) return false;
         }
         // ---- the hyper-connection write of this half; fused with the next half's norm when nothing else
-        // touches R in between (not the stage's last half, not before the PLE block of layer 1, not under a
-        // control vector)
+        // touches R in between (not the stage's last half, not before the PLE block of layer 1)
         const int64_t nl = half == 0 ? l : l + 1;
-        const bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) &&
-                          !(half == 1 && basalt::kernels::cvec().covers(l));
+        const bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on);
         const core::WeightRef* wnn = nullptr;
         if (fuse) {
             const core::LayerView vn(*m.wt, nl);
@@ -76,8 +73,6 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         } else {
             gr_write(m.R, m.bo, m.inj, HC, T, m.cs);
         }
-        if (half == 1 && basalt::kernels::cvec().covers(l))   // --control-vector-scaled
-            basalt::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
     }
     return true;
 }

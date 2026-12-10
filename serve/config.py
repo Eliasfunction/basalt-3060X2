@@ -73,7 +73,7 @@ def split_engine_extras(extras: list[str]) -> list[str]:
 
 
 # engine flags that take several values, with their form; every other engine flag takes one
-ENGINE_VALUE_FORMS = {"control-vector-layer-range": ["start", "end"]}
+ENGINE_VALUE_FORMS: dict[str, list[str]] = {}
 
 
 def engine_words(key: str, value) -> list[str]:
@@ -488,11 +488,6 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
             if not ok(value):
                 raise SystemExit(f"[server] error: sampling.{key}={value!r}: expected {expected}")
             out[key] = convert(value)
-        elif key == "experimental_speed_projection":
-            if not isinstance(value, bool):
-                raise SystemExit(f"[server] error: sampling.{key}={value!r}: expected true or "
-                                 "false (the default for requests that leave it out, when the engine has the vector)")
-            out[key] = value
         else:
             print(f"[server] warning: sampling.{key} is not a known key, ignored", flush=True)
     return out
