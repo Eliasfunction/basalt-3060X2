@@ -221,7 +221,9 @@ int64_t ExpertCache::slots_within(int64_t bytes) const {
 
 int64_t ExpertCache::slots_after_shrink(int64_t keep_bytes) const {
     int64_t keep = 0;
-    while (keep < (int64_t) segs_.size() && seg_off_[(size_t) keep] < keep_bytes) ++keep;
+    // a segment the cut falls inside goes too: every caller asks for at least the bytes past `keep_bytes` back, and a
+    // 1 GiB head segment kept whole would give nothing (a short context's granule tail is soon used up)
+    while (keep < (int64_t) segs_.size() && seg_off_[(size_t) keep] + seg_size_[(size_t) keep] <= keep_bytes) ++keep;
     if (segs_.empty() || keep >= mapped_segs_) return slots();
     const int64_t kept = keep > 0 ? seg_off_[(size_t) keep - 1] + seg_size_[(size_t) keep - 1] : 0;
     return slots_within(kept);
@@ -233,7 +235,9 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
         return false;
     }
     int64_t keep = 0;   // the segments [0, keep) hold the first keep_bytes
-    while (keep < (int64_t) segs_.size() && seg_off_[(size_t) keep] < keep_bytes) ++keep;
+    // a segment the cut falls inside goes too: every caller asks for at least the bytes past `keep_bytes` back, and a
+    // 1 GiB head segment kept whole would give nothing (a short context's granule tail is soon used up)
+    while (keep < (int64_t) segs_.size() && seg_off_[(size_t) keep] + seg_size_[(size_t) keep] <= keep_bytes) ++keep;
     if (keep >= mapped_segs_) return true;
     if (cudaDeviceSynchronize() != cudaSuccess) {
         err = std::string("the device failed before the cache shrank: ") + cudaGetErrorString(cudaGetLastError());
