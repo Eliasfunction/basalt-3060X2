@@ -79,89 +79,17 @@ def flag_refused(engine_bin: str, path: str, group: list[str]) -> bool:
     return f"unknown argument: {group[0]}" in run.stderr
 
 
-def _labeled_dir() -> Path | None:
-    """A temp directory a Low-integrity process may write, or None if the call is refused: a process started from
-    an image labeled Low runs at Low and cannot write the Medium dir this server creates (No-Write-Up), failing
-    every embedding write. The DACL is tempfile's own private one (owner, SYSTEM, administrators), inherited here."""
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        class SecurityAttributes(ctypes.Structure):
-            _fields_ = [("nLength", wintypes.DWORD), ("lpSecurityDescriptor", ctypes.c_void_p),
-                        ("bInheritHandle", wintypes.BOOL)]
-
-        advapi32, kernel32 = ctypes.windll.advapi32, ctypes.windll.kernel32
-        advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = \
-            [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.DWORD)]
-        kernel32.CreateDirectoryW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(SecurityAttributes)]
-        psd = ctypes.c_void_p()
-        sddl = "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)S:(ML;OICI;NW;;;LW)"
-        if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(psd), None):
-            return None
-        try:
-            for _ in range(10):
-                directory = Path(tempfile.gettempdir()) / f"basalt-vision-{uuid.uuid4().hex[:8]}"
-                if kernel32.CreateDirectoryW(str(directory),
-                                             ctypes.byref(SecurityAttributes(ctypes.sizeof(SecurityAttributes), psd,
-                                                                            False))):
-                    return directory
-        finally:
-            kernel32.LocalFree(psd)
-    except Exception:
-        pass
-    return None
+# The encoder's scratch files (a request's images, the encoder's answer, the embeddings the engine reads) live in RAM
+# only: a folder on this tmpfs, never on a disk. Nothing an image becomes is kept on disk, whoever sent it.
+RAM_DIR = Path("/dev/shm")
 
 
-def _runs_low(exe) -> bool:
-    """Whether the process started from `exe` runs at Low integrity: the only case where the scratch dir this Medium
-    server creates is closed to the encoder by No-Write-Up. An unsigned image labeled Low runs at Low; a signed image's
-    label is ignored, but the encoder we ship is unsigned. Absent or unreadable: False, the safe side that keeps the
-    ordinary private dir rather than opening a Low write to every Low process on the machine."""
-    if not exe:
-        return False
-    try:
-        import ctypes
-        import re
-        from ctypes import wintypes
-
-        advapi32, kernel32 = ctypes.windll.advapi32, ctypes.windll.kernel32
-        advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
-        advapi32.GetNamedSecurityInfoW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
-                                                   ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-                                                   ctypes.POINTER(ctypes.c_void_p)]
-        advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW.restype = wintypes.BOOL
-        advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW.argtypes = \
-            [ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p),
-             ctypes.POINTER(wintypes.DWORD)]
-        psd = ctypes.c_void_p()
-        if advapi32.GetNamedSecurityInfoW(str(exe), 1, 0x00000010, None, None, None, None, ctypes.byref(psd)) != 0:
-            return False
-        try:
-            text, size = ctypes.c_void_p(), wintypes.DWORD()
-            if not advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW(psd, 1, 0x00000010,
-                                                                                 ctypes.byref(text), ctypes.byref(size)):
-                return False
-            try:
-                # a Low mandatory label ACE; S-1-16-4096 in case the well-known-SID name is not resolved
-                return bool(re.search(r"\(ML;[^)]*;;;(?:LW|S-1-16-4096)\)", ctypes.wstring_at(text.value)))
-            finally:
-                kernel32.LocalFree(text)
-        finally:
-            kernel32.LocalFree(psd)
-    except Exception:
-        return False
-
-
-def _vision_dir(exe=None) -> Path:
-    """The encoder's scratch directory: images in, embeddings out, shared with the encoder process by path. Labeled Low
-    only when `exe`, the process that writes it, is a Low image; an ordinary Medium encoder gets tempfile's own private
-    dir, so the Low write is not opened to every Low process on the machine."""
-    if os.name == "nt" and _runs_low(exe):
-        directory = _labeled_dir()
-        if directory is not None:
-            return directory
-    return Path(tempfile.mkdtemp(prefix="basalt-vision-"))
+def _vision_dir() -> Path:
+    """The encoder's scratch directory in RAM (RAM_DIR), shared with the encoder by path. RuntimeError when there is no
+    RAM folder: the images are not encoded through a disk instead."""
+    if not RAM_DIR.is_dir() or not os.access(RAM_DIR, os.W_OK | os.X_OK):
+        raise RuntimeError(f"images need a writable RAM folder {RAM_DIR} (tmpfs): they are never written to disk")
+    return Path(tempfile.mkdtemp(prefix="basalt-vision-", dir=RAM_DIR))
 
 
 class VideoRows(NamedTuple):
@@ -189,13 +117,13 @@ class Vision:
             log = open(log, "a", encoding="utf-8")
             self._owns_log = True
         self._log = log
-        self.dir = _vision_dir(cfg["vision_bin"])
+        self.dir = _vision_dir()
         self.spawn = (args, log, env)                   # to start again
         self.stopped = False
         self.ready_s = 0.0                              # last start's time to READY
         self.proc = None
         self.lock = threading.Lock()
-        self.cache: dict[str, tuple[Path, int, int, str]] = {}  # LRU cache: file, image tokens, bytes, publish digest
+        self.cache: dict[str, tuple[bytes, int]] = {}   # LRU cache in process memory: embeddings, image tokens
         self.cache_bytes = 0
         self.pinned: dict[str, int] = {}                # image -> requests using it
         self.videos: dict[str, VideoRows] = {}          # a cached video's groups, beside its cache entry
@@ -461,7 +389,7 @@ class Vision:
             if blob is not None and key in self.videos:
                 return blob, self.videos[key]
             tag = uuid.uuid4().hex[:8]                                 # per attempt, as for an image
-            vid, part, out = self.dir / f"{key}-{tag}.vid", self.dir / f"{key}-{tag}.part", self.dir / f"{key}.sve"
+            vid, part = self.dir / f"{key}-{tag}.vid", self.dir / f"{key}-{tag}.part"
             vid.write_bytes(data)
             try:
                 line = self._encv(vid, part, words)
@@ -471,10 +399,9 @@ class Vision:
                 _unlink_quietly(part)
                 raise ValueError("the video could not be read: " + (line[4:] if line.startswith("ERR") else
                                                                      "the vision encoder stopped"))
-            os.replace(part, out)                                      # published whole
             rows = video_rows(line)
             self.videos[key] = rows
-            blob, _ = self._remember(key, out, rows.groups * rows.rows)
+            blob, _ = self._remember(key, part, rows.groups * rows.rows)
             return blob, rows
 
     def _encv(self, video: Path, out: Path, words: str) -> str:
@@ -532,7 +459,7 @@ class Vision:
             # the image and the encoder's answer are written under names of this attempt: the encoder holds the image
             # while it reads it, so a second attempt at the same image must not write under that open handle
             tag = uuid.uuid4().hex[:8]
-            img, part, out = self.dir / f"{key}-{tag}.img", self.dir / f"{key}-{tag}.part", self.dir / f"{key}.sve"
+            img, part = self.dir / f"{key}-{tag}.img", self.dir / f"{key}-{tag}.part"
             img.write_bytes(data)
             try:
                 line = self._enc(img, part)
@@ -542,8 +469,7 @@ class Vision:
                 _unlink_quietly(part)
                 raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
                                                                      "the vision encoder stopped"))
-            os.replace(part, out)                                      # published whole: a reader never sees half of it
-            return self._remember(key, out, int(line.split()[1]))
+            return self._remember(key, part, int(line.split()[1]))
 
     def _enc(self, img: Path, out: Path) -> str:
         """One ENC round trip with the sidecar: its `OK <n> ...` or `ERR ...` line."""
@@ -569,51 +495,27 @@ class Vision:
         return line
 
     def _remember(self, key: str, out: Path, n: int) -> tuple[bytes, int]:
-        """Publish an encoder's answer: read and digest its bytes ONCE, and hand them back, so the request that
-        published them sends the very bytes it verified rather than trusting a later read of a Low-writable file."""
-        blob = out.read_bytes()
-        self.cache[key] = (out, n, len(blob), hashlib.sha256(blob).hexdigest())
+        """Take an encoder's answer into the in-memory cache and drop its scratch file."""
+        try:
+            blob = out.read_bytes()
+        finally:
+            _unlink_quietly(out)
+        self.cache[key] = (blob, n)
         self.cache_bytes += len(blob)
         self._evict()
         return blob, n
 
     def _read_verified(self, key: str) -> bytes | None:
-        """A cache hit as the verified bytes the request will send, or None to fall through to a re-encode. The file is
-        read ONCE and its digest checked against the one taken at publish, and it is THIS read's bytes the caller writes
-        into its combined file, so a same-user Low process that swaps the cached .sve after this point cannot change what
-        the model receives for this request. Residuals provenance cannot close while the scratch dir is Low-writable (the
-        shipped encoder is unsigned, so the dir must be Low): a process that races the server's FIRST read of the answer
-        at publish blesses its own digest, and the transient req-*.sve the engine reads back is written into the same
-        Low dir. Both share the root cause of needing the Low dir at all, and are not closed by this check."""
+        """A cache hit's embeddings, or None to encode."""
         entry = self.cache.get(key)
-        if entry is None:
-            return None
-        try:
-            blob = entry[0].read_bytes()
-        except OSError:
-            self._forget(key)
-            return None
-        if hashlib.sha256(blob).hexdigest() != entry[3]:
-            self._forget(key)
-            return None
-        return blob
-
-    def _forget(self, key: str) -> None:
-        """Drop a cache entry and its file when provenance fails. The caller's pin is left in place, so the image is
-        re-encoded rather than left missing under a request that is already using it."""
-        entry = self.cache.pop(key, None)
-        if entry is not None:
-            _unlink_quietly(entry[0])
-            self.cache_bytes -= entry[2]
-            self.videos.pop(key, None)
+        return entry[0] if entry is not None else None
 
     def _evict(self) -> None:
         for k in [k for k in self.cache if k not in self.pinned]:
             if self.cache_bytes <= VISION_CACHE_BYTES:
                 break
-            path, _, size, _ = self.cache.pop(k)
-            _unlink_quietly(path)
-            self.cache_bytes -= size
+            blob, _ = self.cache.pop(k)
+            self.cache_bytes -= len(blob)
             self.videos.pop(k, None)
 
     def _quit(self):
@@ -644,16 +546,16 @@ class Vision:
 
 class EngineVision(Vision):
     """The encoder inside the engine process (`--vision dynamic`): `ENC` lines go over the engine's own pipe, the engine
-    borrows expert-cache slots for the encode and gives them back. Same cache, same files as the sidecar's."""
+    borrows expert-cache slots for the encode and gives them back. Same in-memory cache as the sidecar's."""
     in_engine = True
 
     def __init__(self, cfg: dict):
-        self.dir = _vision_dir(cfg.get("engine_bin"))   # the engine process writes the .part: gate on its image label
+        self.dir = _vision_dir()
         self.engine = None                              # set by attach() once the engine exists
         self.stopped = False
         self.ready_s = 0.0
         self.lock = threading.Lock()
-        self.cache: dict[str, tuple[Path, int, int, str]] = {}
+        self.cache: dict[str, tuple[bytes, int]] = {}
         self.cache_bytes = 0
         self.pinned: dict[str, int] = {}
         self.videos: dict[str, VideoRows] = {}
@@ -674,7 +576,7 @@ class EngineVision(Vision):
         return True
 
     def unload(self):
-        """The engine unloads itself; encoded images stay cached on disk."""
+        """The engine unloads itself; encoded images stay cached in memory."""
 
     def restart(self):
         pass
@@ -728,9 +630,7 @@ class EngineVision(Vision):
                     lines = self.engine.encode_images(jobs)
                     for k, (_, part), line in zip(todo, jobs, lines):
                         n = int(line.split()[1])              # an ERR line raises here, as it did before
-                        out = self.dir / f"{k}.sve"
-                        os.replace(part, out)                 # published whole: a reader never sees half of it
-                        results[k] = self._remember(k, out, n)
+                        results[k] = self._remember(k, part, n)
             finally:
                 for img, part in jobs:
                     _unlink_quietly(img)
