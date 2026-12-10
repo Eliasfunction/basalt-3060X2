@@ -25,6 +25,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace basalt::core {
@@ -66,6 +67,9 @@ public:
     /// Reads the section's weights to the current device (rounded as `wf` says) and allocates `sessions` ring sets.
     bool load(const FileRange& section, const Json& meta, const ModelGeometry& g, int sessions, Dflash2Weights wf,
               std::string& err);
+    /// Before bind: the 2-bit screen and its Q8_0 rows hold only these token ids (ascending, below the vocabulary); the
+    /// drafts then come from them alone.  Only a Q6_K head's screen (the Q8_0 copy) takes a subset.
+    void set_screen_vocab(std::vector<int32_t> ids) { sv_ = std::move(ids); }
     /// The target's head (Q8_0 rows the native MMVQ takes) and its vocabulary.
     bool bind(const NativeHead* head, int64_t n_vocab, std::string& err);
     bool on() const { return loaded_; }
@@ -169,6 +173,9 @@ private:
     int32_t *h_meta_ = nullptr, *h_ids_ = nullptr;   // pinned
     float* h_conf_ = nullptr;
     int64_t att_cells_ = 0;
+    std::vector<int32_t> sv_;          // the screen's token ids (empty: the whole vocabulary)
+    int32_t* sv_dev_ = nullptr;        // sv_ on the device (null: no subset)
+    int64_t screen_rows_ = 0;          // the rows the screen holds
     int multi_ = 1;   // the sessions a draft_multi takes (min(sessions, kMaxDraftSlots)); the scratch holds multi_ blocks
 };
 

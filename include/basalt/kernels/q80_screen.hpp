@@ -32,5 +32,8 @@ size_t q80_screen_topk_scratch_bytes(int64_t n_rows, int ncols);
 /// [0] and [1] zero), the best first, the lower row on a tie.  Device pointers; capturable.
 void q80_screen_topk(const void* screen, const void* head_q8_0, const void* x_q8_1, int n_in, int64_t n_rows, int ncols,
                      int k, void* scratch, float* out, int stride, void* stream);
+/// A screen over a subset of the head's rows (row i is token map[i]): the k ids of each of `n_rows` rows of
+/// q80_screen_topk's output turned from subset rows into token ids, in place (k <= 128).  Device pointers; capturable.
+void q80_screen_remap_ids(float* rows, int n_rows, int k, int stride, const int32_t* map, void* stream);
 
 }  // namespace basalt::kernels
