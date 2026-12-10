@@ -188,6 +188,19 @@ __global__ void dequant_kernel(const uint8_t* __restrict__ blocks, int64_t row_b
     }
 }
 
+// One thread per 32-value group of row ids[r] (device ids: a captured graph reads each replay's tokens), times `scale`.
+template <int TYPE>
+__global__ void dequant_gather_kernel(const uint8_t* __restrict__ blocks, int64_t row_bytes, const int32_t* __restrict__ ids,
+                                      int64_t rows, int64_t groups_per_row, float scale, float* __restrict__ out) {
+    const int64_t g = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= rows * groups_per_row) return;
+    const int64_t r = g / groups_per_row, gi = g % groups_per_row;
+    float tmp[32];
+    group32<TYPE>(blocks + (int64_t) ids[r] * row_bytes, (int) gi, tmp);
+#pragma unroll
+    for (int i = 0; i < 32; ++i) out[g * 32 + i] = tmp[i] * scale;
+}
+
 bool geometry(int type, int& block_elems, int& block_bytes) {
     switch (type) {
     case 2: block_elems = 32; block_bytes = 18; return true;
@@ -265,6 +278,35 @@ void dequant_f16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, 
         return;
     }
     launch<H16>(ggml_type, blocks, row0, rows, cols, reinterpret_cast<H16*>(out), stream);
+}
+
+void dequant_rows_f32(int ggml_type, const void* blocks, const int32_t* ids, int64_t rows, int64_t cols, float scale, float* out,
+                      void* stream) {
+    int be = 0, bb = 0;
+    if (!geometry(ggml_type, be, bb) || cols % be != 0 || rows <= 0) {
+        basalt::log::error("basalt", "dequant_rows: unsupported type %d or shape %lld x %lld", ggml_type, (long long) rows,
+                           (long long) cols);
+        std::exit(1);
+    }
+    const int64_t row_bytes = cols / be * bb, gpr = cols / 32, total = rows * gpr;
+    const unsigned grid = (unsigned) ((total + 255) / 256);
+    const uint8_t* p = (const uint8_t*) blocks;
+    cudaStream_t st = (cudaStream_t) stream;
+#define GATHER_CASE(TY) dequant_gather_kernel<TY><<<grid, 256, 0, st>>>(p, row_bytes, ids, rows, gpr, scale, out); break
+    switch (ggml_type) {
+    case 2: GATHER_CASE(2);
+    case 6: GATHER_CASE(6);
+    case 7: GATHER_CASE(7);
+    case 8: GATHER_CASE(8);
+    case 11: GATHER_CASE(11);
+    case 12: GATHER_CASE(12);
+    case 13: GATHER_CASE(13);
+    case 14: GATHER_CASE(14);
+    case 20: GATHER_CASE(20);
+    case 23: GATHER_CASE(23);
+    case 42: GATHER_CASE(42);
+    }
+#undef GATHER_CASE
 }
 
 void dequant_f32(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, float* out, void* stream) {

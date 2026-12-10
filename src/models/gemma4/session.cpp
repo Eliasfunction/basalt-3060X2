@@ -10,21 +10,18 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/graph.hpp"
 #include "basalt/core/on_device.hpp"
-#include "basalt/kernels/expert_plan.hpp"
-#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/pdl.hpp"
-#include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/sampler.hpp"
-#include "basalt/kernels/window_gemm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/gemma4/kernels.hpp"
 #include "basalt/program/expert_spill.hpp"
-#include "models/gemma4/experts.hpp"
 #include "models/gemma4/model.hpp"
 #include "models/gemma4/prompt.hpp"
+#include "models/gemma4/qmat.hpp"
 
 #include <cuda_runtime.h>
 
@@ -44,7 +41,6 @@ namespace basalt::models::gemma4 {
 namespace {
 
 namespace bk = basalt::kernels;
-namespace wg = basalt::kernels::wgemm;
 
 constexpr int kStage = 4;   // pinned staging slots for a call's tokens and positions
 // with the KV pool: the device memory a slot's own graphs take while it runs, counted in the pool's budget
@@ -56,34 +52,24 @@ constexpr uint64_t kSessionGraphs = 48ull << 20;
 // read beside the batch windows (on the reading thread).
 struct Shared {
     int R = kRows;
-    float *x = nullptr, *tmp = nullptr, *mlp = nullptr, *xr = nullptr, *xn = nullptr;   // [R][E]
-    float *q = nullptr, *k = nullptr, *v = nullptr, *qp = nullptr;                      // [R][qmax] / [R][kmax]
-    float *g = nullptr, *u = nullptr;                                                   // [R][n_ff_pad]
-    void* act = nullptr;                                                                // wgemm activations
-    wg::Workspace ws;   // the NVFP4 MLP products' split-K sums (FP8 products take none: the drafters' chains never touch it)
-    float *rlog = nullptr, *rw = nullptr;
-    int32_t* ids = nullptr;
-    void* xq = nullptr;                                                                 // q8_1 of the experts' input
-    unsigned long long* ex_ptr = nullptr;
-    int32_t *ex_start = nullptr, *ex_ng = nullptr, *ex_dst = nullptr, *ex_tok = nullptr;
-    void* ex_scr = nullptr;
-    float* ex_rows = nullptr;                                                           // [R * k][E]
+    float *x = nullptr, *tmp = nullptr, *mlp = nullptr, *xn = nullptr;   // [R][E]; xn: the next product's normed rows
+    float *q = nullptr, *k = nullptr, *v = nullptr, *qp = nullptr;       // [R][qmax] / [R][kmax]; q also the attention's out
+    float *g = nullptr, *u = nullptr;                                    // [R][n_ff]
+    QScratch qs;                                                         // the products' q8_1 rows
     float* attn_scr = nullptr;
-    float* blog = nullptr;                                                              // a batch's logits [R][V]
-    int32_t* io = nullptr;                                                              // tokens [R], positions [R]
+    float* blog = nullptr;                                               // a batch's logits [R][V]
+    int32_t* io = nullptr;                                               // tokens [R], positions [R]
     model::BatchShared batch;
     PromptPath prompt;
     std::unique_ptr<Shared> side;
-    const Gemma4Model* owner = nullptr;   // registered the prompt path as the image encoder's lender
     std::vector<void*> bufs;
     ~Shared() {
-        if (owner) owner->set_prompt(nullptr);
         for (void* p : bufs) cudaFree(p);
     }
     bool init(const Gemma4Model& m, int rows, bool main, std::string& err) {
         R = rows;
         const Geometry& g = m.geo();
-        const int64_t E = g.n_embd, F = m.n_ff_pad();
+        const int64_t E = g.n_embd, F = m.n_ff();
         int64_t qmax = 0, kmax = 0;
         for (int l = 0; l < g.n_layers; ++l) {
             const LayerShape s = g.shape(l);
@@ -101,50 +87,25 @@ struct Shared {
             return p;
         };
         auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
-        x = f(R * E), tmp = f(R * E), mlp = f(R * E), xr = f(R * E), xn = f(R * E);
+        x = f(R * E), tmp = f(R * E), mlp = f(R * E), xn = f(R * E);
         q = f(R * qmax), k = f(R * kmax), v = f(R * kmax), qp = f(R * qmax);
-        g_alloc(f, R, F);
-        act = a(wg::act_bytes(std::max({E, qmax, F})));
+        this->g = f(R * F), u = f(R * F);   // (g: the geometry in this scope)
         attn_scr = f((int64_t) attn_scratch_floats(kRows, g.n_head, std::max(g.hd_swa, g.hd_full)));   // (attn_rows' groups)
         blog = main ? f(R * g.n_vocab) : nullptr;   // a batch window's logits (the side scratch reads prompts: no head)
         io = (int32_t*) a(2 * R * 4);
-        mlp_workspace(g, F, m.mlp_nvfp4(), ws.partial_floats, ws.tickets_n);
-        if (ws.tickets_n) {
-            ws.partial = f((int64_t) ws.partial_floats);
-            ws.tickets = (int32_t*) a(ws.tickets_n * 4);
-            if (ok && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
-        }
-        if (g.moe()) {
-            const int64_t P = R * g.n_used;
-            rlog = f(R * g.n_expert), rw = f(P);
-            ids = (int32_t*) a((size_t) P * 4);
-            xq = a((size_t) R * (E / 32) * 36);   // q8_1 blocks of 32 values
-            ex_ptr = (unsigned long long*) a((size_t) P * 8);
-            ex_start = (int32_t*) a((size_t) (P + 2) * 4);
-            ex_ng = (int32_t*) a(4);
-            ex_dst = (int32_t*) a((size_t) P * 4);
-            ex_tok = (int32_t*) a((size_t) P * 4);
-            ex_scr = a(bk::native_expert_scratch_bytes(P, g.n_ff_exp));
-            ex_rows = f(P * E);
-        }
         if (!ok) {
             cudaGetLastError();
             err = "out of device memory for the forward's scratch";
             return false;
         }
+        if (!qs.init(R, m.max_k(), err)) return false;
         if (!main) return true;
         if (!prompt.init(m, err)) return false;
-        owner = &m;
-        m.set_prompt(&prompt);
         if (m.pooled()) {   // a slot's short prompt chunk beside the batch windows
             side = std::make_unique<Shared>();
             if (!side->init(m, kRows, false, err)) return false;
         }
         return true;
-    }
-    template <class F>
-    void g_alloc(F& f, int64_t R, int64_t FF) {
-        g = f(R * FF), u = f(R * FF);
     }
 };
 
@@ -154,7 +115,7 @@ struct Drafts {
     float *in = nullptr, *hs = nullptr, *q = nullptr, *qp = nullptr, *att = nullptr, *tmp = nullptr, *xn = nullptr;
     float *gt = nullptr, *up = nullptr, *h = nullptr, *mlp = nullptr, *logits = nullptr, *lp = nullptr, *lp_scr = nullptr;
     float* attn_scr = nullptr;
-    void* act = nullptr;
+    QScratch qs;                    // the chain's products (one row: MMVQ), on the session's stream
     int32_t* io = nullptr;          // [0] pos, [1] pos - 1, [2..] the anchor then each draft
     int32_t* io_h = nullptr;        // pinned
     float* lp_h = nullptr;          // pinned: each draft's log probability row
@@ -245,7 +206,7 @@ public:
         }
         if (const DrafterWeights* dw = m_.drafter()) {
             tap_ = (float*) (pooled ? carve(tap_bytes) : alloc(tap_bytes, ok));
-            const int64_t E = g_.n_embd, DE = dw->n_embd, F = dw->n_ff_pad;
+            const int64_t E = g_.n_embd, DE = dw->n_embd, F = dw->n_ff;
             int64_t qmax = 0;
             for (const DrafterLayer& l : dw->layers) qmax = std::max<int64_t>(qmax, (int64_t) l.sh.n_head * l.sh.hd);
             auto f = [&](int64_t n) { return (float*) alloc((size_t) n * 4, ok); };
@@ -253,8 +214,8 @@ public:
             ds_.gt = f(F), ds_.up = f(F), ds_.h = f(F), ds_.mlp = f(DE), ds_.logits = f(g_.n_vocab);
             ds_.lp = f((int64_t) kRows * bk::kLogprobStride), ds_.lp_scr = f((int64_t) bk::row_logprobs_scratch_floats(1, g_.n_vocab));
             ds_.attn_scr = f((int64_t) attn_scratch_floats(1, dw->layers[0].sh.n_head, std::max(g_.hd_swa, g_.hd_full)));
-            ds_.act = alloc(wg::act_bytes(std::max({2 * E, qmax, F})), ok);
-            ds_.io = (int32_t*) alloc((2 + kRows + 1) * 4, ok);
+            if (ok && !ds_.qs.init(1, std::max({2 * E, qmax, F}), err)) return false;
+            ds_.io =(int32_t*) alloc((2 + kRows + 1) * 4, ok);
             if (ok && cudaMallocHost((void**) &ds_.io_h, (2 + kRows + 1) * 4) != cudaSuccess) ok = false;
             else if (ok) pinned_.push_back(ds_.io_h);
             if (ok && cudaMallocHost((void**) &ds_.lp_h, (size_t) kRows * bk::kLogprobStride * 4) != cudaSuccess) ok = false;
@@ -300,11 +261,7 @@ public:
             head_rows_ = head;
             win_pos_ = r.pos + t0;
             win_rows_ = n;
-            if (!want) {
-                if (TierExperts* ex = m_.experts(); ex && ex->off_card() && !last && cudaStreamSynchronize(stream_) != cudaSuccess)
-                    return {model::Status::Error, "gemma4: the window failed"};
-                continue;
-            }
+            if (!want) continue;
             const int32_t* p = draw(r, t0, head, err, stream_);
             if (!p || cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the pick failed"};
             if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
@@ -336,8 +293,7 @@ protected:
         }
         return true;
     }
-    bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override {
-        if (TierExperts* ex = m_.experts(); ex && !ex->begin_window(v.stream, err)) return false;
+    bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string&) override {
         key.push_back((uint64_t) stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data()));
         return true;
     }
@@ -348,10 +304,6 @@ protected:
         return true;
     }
     void batch_take(const model::BatchView& v, int i) override {
-        if (TierExperts* ex = m_.experts(); ex && i == 0) {   // once a window, after its launch
-            ex->issue_copies();
-            ex->end_window(v.w.rows, v.stream);
-        }
         const model::DecodeRequest& r = v.reqs[i];
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
         const int h = v.head[i];
@@ -395,11 +347,6 @@ public:
             const int64_t at = r.pos + t0;
             const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
             if (n > kRows) {   // the prompt path
-                if (!sh_->prompt.begin(ps, err)) return {model::Status::Error, "gemma4: " + err};
-                struct End {
-                    PromptPath& p;
-                    ~End() { p.end(); }
-                } end{sh_->prompt};
                 try {
                     sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside);
                 } catch (const std::exception& e) {
@@ -433,45 +380,6 @@ public:
             }
         }
         if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the prompt failed"};
-        stale_ = false;
-        return {};
-    }
-
-    // ---- [vision] images (vision.hpp, vision_encoder.hpp): a picture's rows stand in for its <|image|> tokens' embeddings,
-    // read as one prompt chunk whose window layers attend both ways among them.
-    model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) override {
-        ImageEncoder& enc = m_.encoder();
-        if (!enc.staged()) return {model::Status::NotImplemented, "gemma4: started without --vision"};
-        std::string err;
-        if (!enc.encode(data, bytes, rows, n_rows, err)) return {model::Status::Error, "gemma4: " + err};
-        grid = {};
-        return {};
-    }
-    void images_done() override { m_.encoder().release(); }
-    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) override {
-        if (stale_ && pos > 0) return stale();
-        if (n_rows < 1 || n_rows > kChunk) return {model::Status::Error, "gemma4: a picture of more rows than a prompt chunk"};
-        if (pos + n_rows > m_.context()) return {model::Status::Refused, "gemma4: the prompt runs past the context"};
-        if (model::Result b = kv_back(pos + n_rows); !b.ok()) return b;
-        hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
-        stale_ = true;   // until the rows are in
-        std::string berr;
-        if (!sh_->prompt.begin(stream_, berr)) return {model::Status::Error, "gemma4: " + berr};
-        struct End {
-            PromptPath& p;
-            ~End() { p.end(); }
-        } end{sh_->prompt};
-        try {
-            sh_->prompt.picture(rows, n_rows, pos, caches_, stream_);
-        } catch (const std::exception& e) {
-            return {model::Status::Error, std::string("gemma4: the picture: ") + e.what()};
-        }
-        std::string err;
-        if (!check(err)) return {model::Status::Error, "gemma4: " + err};
-        hist_.insert(hist_.end(), (size_t) n_rows, g_.image_token);
-        win_rows_ = 0;     // no drafter state and no logits for these rows
-        head_rows_ = 0;
-        if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the picture failed"};
         stale_ = false;
         return {};
     }
@@ -515,10 +423,7 @@ public:
     // the KV format and the experts' placement (a community row reads both); a dense model has no expert to spill
     std::string info_words() const override {
         const std::string kv = m_.kv_type() == KvType::F8 ? "kv=fp8" : "kv=fp16";
-        core::ExpertTier* t = m_.tier();
-        return t ? "expert_slots=" + std::to_string(t->gpu_slots()) + " expert_slots_primary=" + std::to_string(t->slots()) +
-                       " ram_experts_mib=" + std::to_string(t->ram_bytes() >> 20) + " " + kv + " " + program::spill_words(t->spill())
-                 : kv + " " + program::spill_words({});
+        return kv + " " + program::spill_words({});
     }
 
     // SLEEP / WAKE: every weight stays on the card, so the session has nothing to lend: ok, no slots, SLEEP goes on to the
@@ -748,9 +653,7 @@ public:
         return line;
     }
     int prefill_window_rows() const override { return pooled_.empty() ? 0 : kChunk; }
-    // with experts off the card a chunk's prompt path takes the tier's copies for its staging (PromptPath::begin shrinks
-    // it): its chunks read between the windows, which run on the whole tier
-    int prefill_beside_rows() const override { return m_.experts_off() ? std::numeric_limits<int>::max() : 1; }
+    int prefill_beside_rows() const override { return 1; }
 
     int64_t kv_bytes() const override {
         if (!pooled_.empty()) return (int64_t) pooled_.backing();
@@ -760,19 +663,6 @@ public:
     }
     size_t cells_bytes_layer(int l) const { return (g_.shape(l).one ? 1 : 2) * (size_t) m_.context() * cell_bytes(l); }
 
-    // the tier's lookups when experts are off the card; else every lookup is a hit
-    ExpertCounts expert_counts() const override {
-        const core::ExpertTier* t = m_.tier();
-        if (t && m_.experts()->off_card()) return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups()};
-        return {lookups_, lookups_, 0, 0};
-    }
-    std::vector<CardExperts> experts_by_card() const override {
-        const core::ExpertTier* t = m_.tier();
-        if (!t) return {};
-        std::vector<CardExperts> out;
-        for (const auto& c : t->slots_by_card()) out.push_back({c.device, c.slots, c.bytes});
-        return out;
-    }
 
 private:
     static model::Result stale() {
@@ -815,19 +705,7 @@ private:
     }
 
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err) {
-        TierExperts* ex = m_.experts();
-        if (ex && !ex->begin_window(stream_, err)) return false;
-        const bool ok = launch_window(tokens, rows, pos0, head, err);
-        if (ex) {
-            ex->issue_copies();
-            ex->end_window(rows, stream_);
-        }
-        return ok && (!ex || !ex->failed(err));
-    }
-
-    bool launch_window(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err) {
         const int64_t keys = stage(tokens, rows, pos0, nullptr);
-        lookups_ += (int64_t) rows * g_.n_used * g_.n_layers;
         const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
         auto it = graphs_.find(key);
         if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
@@ -873,7 +751,7 @@ private:
             Attn g = a;
             g.q = a.q + (size_t) r0 * qd;
             g.pos = a.pos + r0;
-            g.act = static_cast<uint16_t*>(a.act) + (size_t) r0 * qd;
+            g.out = a.out + (size_t) r0 * qd;
             if (a.kv.at.n > 0) {   // the segments that hold rows r0 .. r0 + n - 1, their first rows from r0
                 g.kv.at.n = 0;
                 for (int k = 0; k < a.kv.at.n; ++k) {
@@ -888,43 +766,30 @@ private:
         }
     }
 
-    void product(const Mat& m, float* y, int64_t ld_y, int rows) {
-        wg::Call c;
-        c.fmt = m.fmt;
-        c.K = m.K;
-        c.m[0] = {m.w, m.rows, m.scale, y, ld_y};
-        c.n = 1;
-        wg::gemm(c, x_->act, rows, x_->ws, stream_);
+    void product(const Mat& m, const float* in, float* y, int64_t ld_y, int rows) {
+        qmat_product(m, in, rows, y, ld_y, x_->qs, stream_);
     }
 
     // The layers and the head over `rows` rows (tokens and positions staged): every row's final normed state into x.xn
     // (and `tap`, when set: the drafter's input), the head over the last `head` rows into `logits` ([head][V], softcapped).
+    // Every product reads fp32 normed rows (x.xn, the attention's out in x.q, the GELU's in x.g) and rounds them to q8_1.
     void body(int rows, int head, int64_t full_keys, float* logits, float* tap) {
         Shared& x = *x_;
         const int E = g_.n_embd;
-        const int64_t F = m_.n_ff_pad();
+        const int64_t F = g_.n_ff;
         const int32_t* tok = x.io;
         const int32_t* pos = x.io + x.R;
         bk::PdlScope pdl(true, true);
-        embed_rows(m_.embedding(), tok, rows, E, g_.embed_scale, x.x, stream_);
-        wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
-        for (int l = 0; l < g_.n_layers; ++l) {   // a layer starts with its attention's input in x.act
+        const Mat& emb = m_.head();   // the tied embedding's rows
+        bk::dequant_rows_f32(emb.type, emb.w, tok, rows, E, g_.embed_scale, x.x, stream_);
+        bk::rms_norm_rows(x.x, m_.layer(0).attn_norm, rows, E, g_.rms_eps, x.xn, stream_);
+        for (int l = 0; l < g_.n_layers; ++l) {   // a layer starts with its attention's input in x.xn
             const LayerWeights& w = m_.layer(l);
             const LayerShape& s = w.sh;
             const int64_t qd = (int64_t) s.n_head * s.hd, kd = (int64_t) s.n_kv * s.hd;
-            {
-                wg::Call c;
-                c.fmt = wg::Format::F8;
-                c.K = E;
-                c.m[0] = {w.q.w, w.q.rows, w.q.scale, x.q, qd};
-                c.m[1] = {w.k.w, w.k.rows, w.k.scale, x.k, kd};
-                c.n = 2;
-                if (!s.one) {
-                    c.m[2] = {w.v.w, w.v.rows, w.v.scale, x.v, kd};
-                    c.n = 3;
-                }
-                wg::gemm(c, x.act, rows, x.ws, stream_);
-            }
+            product(w.q, x.xn, x.q, qd, rows);
+            product(w.k, x.xn, x.k, kd, rows);
+            if (!s.one) product(w.v, x.xn, x.v, kd, rows);
             Prep p;
             p.q = x.q, p.k = x.k, p.v = x.v, p.ldq = qd, p.ldk = kd, p.ldv = kd;
             p.pos = pos;
@@ -939,99 +804,51 @@ private:
             a.kv = p.kv;
             a.max_keys = s.window > 0 ? s.window : full_keys;
             a.scratch = x.attn_scr;
-            a.act = x.act;
+            a.out = x.q;   // the projections are spent
             attn_rows(a, qd, rows);
-            product(w.o, x.tmp, E, rows);
+            product(w.o, x.q, x.tmp, E, rows);
             // the MLP
             add_norm(x.x, x.tmp, w.post_attn, g_.rms_eps, rows, E, stream_);
-            wg::norm_pack(x.x, w.ffn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
-            {
-                wg::Call c;
-                c.fmt = w.gate.fmt;
-                c.K = E;
-                c.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, x.g, F};
-                c.m[1] = {w.up.w, w.up.rows, w.up.scale, x.u, F};
-                c.n = 2;
-                wg::gemm(c, x.act, rows, x.ws, stream_);
-            }
-            gelu_pack(x.g, x.u, rows, g_.n_ff, F, F, x.act, stream_);
-            product(w.down, x.mlp, E, rows);
+            bk::rms_norm_rows(x.x, w.ffn_norm, rows, E, g_.rms_eps, x.xn, stream_);
+            product(w.gate, x.xn, x.g, F, rows);
+            product(w.up, x.xn, x.u, F, rows);
+            gelu_mul(x.g, x.u, rows, (int) F, F, F, x.g, stream_);
+            product(w.down, x.g, x.mlp, E, rows);
             FfnEnd fe;
             fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.scalar = w.scalar, fe.eps = g_.rms_eps;
-            if (g_.moe()) {   // the router reads the residual unweighted-normed; the experts its pre_ffw2 norm
-                moe_inputs(x.x, w.pre_ffw2, g_.rms_eps, rows, E, x.xr, x.xq, stream_);
-                bk::RouterArgs ra;
-                ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = g_.n_used, ra.weight_scale = 1.f, ra.gate = bk::RouterGate::Softmax;
-                bk::router(x.xr, w.router, nullptr, rows, ra, x.rlog, x.ids, x.rw, stream_);
-                TierExperts& ex = *m_.experts();
-                const bool off = ex.off_card();
-                if (off) ex.ring(l, rows, x.xr, w.pre_ffw2, x.ids, stream_);
-                bk::moe_plan(x.ids, rows, g_.n_used, g_.n_expert, ex.tab(l), x.ex_ptr, x.ex_start, x.ex_ng, x.ex_dst, x.ex_tok, stream_);
-                bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
-                L.gelu = true;
-                const int pairs = rows * g_.n_used;
-                bk::native_expert_grouped(L, x.ex_ptr, x.ex_start, x.ex_ng, x.ex_dst, x.ex_tok, std::min(pairs, g_.n_expert), pairs,
-                                          x.xq, x.ex_scr, x.ex_rows, stream_);
-                if (off) ex.merge(l, rows, x.ids, x.ex_rows, stream_);
-                fe.experts = x.ex_rows, fe.weights = x.rw, fe.k = g_.n_used, fe.n1 = w.post_ffw1, fe.n2 = w.post_ffw2;
-            }
-            if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
-                fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
-            } else {
-                fe.next_w = m_.output_norm(), fe.xn = x.xn;
-            }
+            fe.next_w = l + 1 < g_.n_layers ? m_.layer(l + 1).attn_norm : m_.output_norm();   // the next input, or the final norm
+            fe.xn = x.xn;
             ffn_end(fe, rows, E, stream_);
         }
         if (tap) cudaMemcpyAsync(tap, x.xn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
         if (head <= 0) return;
-        wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
-        {
-            const Mat& hm = m_.head();
-            wg::Call c;
-            c.fmt = wg::Format::F8;
-            c.K = hm.K;
-            c.m[0] = {hm.w, hm.rows, nullptr, logits, (int64_t) g_.n_vocab};
-            c.m[0].row_scales = hm.scale;
-            c.n = 1;
-            wg::gemm(c, x.act, head, x.ws, stream_);
-        }
+        product(m_.head(), x.xn + (size_t) (rows - head) * E, logits, (int64_t) g_.n_vocab, head);
         softcap(logits, (int64_t) head * g_.n_vocab, g_.softcap, stream_);
     }
 
-    void dproduct(const Mat& m, const float* x, int64_t ld_x, float* y, bool row_scales = false) {
-        wg::pack(x, ld_x, m.K, 1, ds_.act, stream_);
-        wg::Call c;
-        c.fmt = wg::Format::F8;
-        c.K = m.K;
-        c.m[0] = {m.w, m.rows, row_scales ? nullptr : m.scale, y, m.rows};
-        if (row_scales) c.m[0].row_scales = m.scale;
-        c.n = 1;
-        wg::gemm(c, ds_.act, 1, sh_->ws, stream_);
-    }
+    // one row through a drafter matrix (MMVQ), on the session's own scratch: several sessions' drafts may be in flight
+    void dproduct(const Mat& m, const float* x, float* y) { qmat_product(m, x, 1, y, m.rows, ds_.qs, stream_); }
 
     // `n` drafts in a chain (launches only): each step embeds its token beside the state, runs the drafter's layers at the
     // anchor's position over the model's caches, draws its pick greedily with its log probability, and hands its state on.
     void draft_chain(int n) {
         const DrafterWeights& dw = *m_.drafter();
         const int E = g_.n_embd, DE = dw.n_embd;
+        const int64_t F = dw.n_ff;
         const int32_t* pos = ds_.io;          // the anchor's position: the rotation
         const int32_t* seen = ds_.io + 1;     // the position before it: the keys' range
         bk::PdlScope pdl(true, true);
         bk::SamplerParams greedy;
         greedy.greedy = true;
         greedy.temperature = 0.f;
+        const Mat& emb = m_.head();
         for (int j = 0; j < n; ++j) {
-            embed_rows(m_.embedding(), ds_.io + 2 + j, 1, E, g_.embed_scale, ds_.in, stream_);
-            dproduct(dw.pre, ds_.in, 2 * E, ds_.hs);
+            bk::dequant_rows_f32(emb.type, emb.w, ds_.io + 2 + j, 1, E, g_.embed_scale, ds_.in, stream_);
+            dproduct(dw.pre, ds_.in, ds_.hs);
             for (const DrafterLayer& w : dw.layers) {
                 const int64_t qd = (int64_t) w.sh.n_head * w.sh.hd;
-                wg::norm_pack(ds_.hs, w.attn_norm, g_.rms_eps, DE, 1, ds_.act, nullptr, stream_);
-                wg::Call c;
-                c.fmt = wg::Format::F8;
-                c.K = DE;
-                c.m[0] = {w.q.w, w.q.rows, w.q.scale, ds_.q, qd};
-                c.n = 1;
-                wg::gemm(c, ds_.act, 1, sh_->ws, stream_);
+                bk::rms_norm_rows(ds_.hs, w.attn_norm, 1, DE, g_.rms_eps, ds_.xn, stream_);
+                dproduct(w.q, ds_.xn, ds_.q);
                 Prep p;
                 p.q = ds_.q, p.ldq = qd, p.pos = pos, p.q_norm = w.q_norm, p.rope = w.rope, p.eps = g_.rms_eps;
                 p.sh = w.sh, p.kv_type = m_.kv_type(), p.q_out = ds_.qp, p.q_only = true;
@@ -1042,25 +859,20 @@ private:
                 a.kv_type = m_.kv_type(), a.kv = p.kv, a.max_keys = w.sh.window > 0 ? w.sh.window : m_.context();
                 a.scratch = ds_.attn_scr, a.out = ds_.att;
                 attn_decode(a, 1, stream_);
-                dproduct(w.o, ds_.att, qd, ds_.tmp);
+                dproduct(w.o, ds_.att, ds_.tmp);
                 add_norm(ds_.hs, ds_.tmp, w.post_attn, g_.rms_eps, 1, DE, stream_);
-                wg::norm_pack(ds_.hs, w.ffn_norm, g_.rms_eps, DE, 1, ds_.act, nullptr, stream_);
-                wg::Call gu;
-                gu.fmt = wg::Format::F8;
-                gu.K = DE;
-                gu.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, ds_.gt, dw.n_ff_pad};
-                gu.m[1] = {w.up.w, w.up.rows, w.up.scale, ds_.up, dw.n_ff_pad};
-                gu.n = 2;
-                wg::gemm(gu, ds_.act, 1, sh_->ws, stream_);
-                gelu_mul(ds_.gt, ds_.up, 1, (int) dw.n_ff_pad, dw.n_ff_pad, dw.n_ff_pad, ds_.h, stream_);
-                dproduct(w.down, ds_.h, dw.n_ff_pad, ds_.mlp);
+                bk::rms_norm_rows(ds_.hs, w.ffn_norm, 1, DE, g_.rms_eps, ds_.xn, stream_);
+                dproduct(w.gate, ds_.xn, ds_.gt);
+                dproduct(w.up, ds_.xn, ds_.up);
+                gelu_mul(ds_.gt, ds_.up, 1, (int) F, F, F, ds_.h, stream_);
+                dproduct(w.down, ds_.h, ds_.mlp);
                 FfnEnd fe;
                 fe.x = ds_.hs, fe.mlp = ds_.mlp, fe.n_post = w.post_ffw, fe.scalar = w.scalar, fe.eps = g_.rms_eps;
                 ffn_end(fe, 1, DE, stream_);
             }
             bk::rms_norm_rows(ds_.hs, dw.out_norm, 1, DE, g_.rms_eps, ds_.xn, stream_);
-            dproduct(dw.head, ds_.xn, DE, ds_.logits, true);
-            dproduct(dw.post, ds_.xn, DE, ds_.in + E);
+            dproduct(dw.head, ds_.xn, ds_.logits);
+            dproduct(dw.post, ds_.xn, ds_.in + E);
             bk::sample_tokens(ds_.logits, 1, g_.n_vocab, nullptr, 0, greedy, ds_.io + 3 + j, stream_);
             bk::row_logprobs(ds_.logits, 1, g_.n_vocab, ds_.io + 3 + j, 0, ds_.lp + (size_t) j * bk::kLogprobStride, ds_.lp_scr, stream_);
         }
@@ -1146,7 +958,6 @@ private:
     int history_len_ = 0;
     bk::SamplerParams sampling_;
     int head_rows_ = 0;
-    int64_t lookups_ = 0;
 };
 
 }  // namespace

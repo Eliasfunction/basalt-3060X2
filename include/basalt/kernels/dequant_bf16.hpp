@@ -21,6 +21,11 @@ void dequant_bf16(int ggml_type, const void* blocks, int64_t row0, int64_t rows,
 void dequant_f16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,
                  void* stream);
 
+/// Rows ids[0..rows) (device ids) of `cols` values into FP32 [rows][cols], each value times `scale`: a token embedding read
+/// straight from its GGUF blocks (the types above but the i-quants).
+void dequant_rows_f32(int ggml_type, const void* blocks, const int32_t* ids, int64_t rows, int64_t cols, float scale, float* out,
+                      void* stream);
+
 /// The same into FP32 (tests and small tensors).
 void dequant_f32(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, float* out, void* stream);
 

@@ -30,11 +30,6 @@ public:
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<Gemma4Model>(); }
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "gemma4"}; }
-    // the 26B A4B's routing order (the experts the card keeps first); a dense pack routes nothing
-    std::vector<std::string> shipped_profiles(const std::string& key) const override {
-        if (key != "gemma4-30x128") return {};
-        return {key + ".prof"};
-    }
     // A call: <|tool_call>call:NAME{key:value,...}<tool_call|>, a string value between <|"|> marks.
     program::grammar::ToolForm tool_form() const override {
         program::grammar::ToolForm f;
@@ -77,14 +72,12 @@ public:
         const core::Json* layers = kv.get("gemma4.block_count");
         return layers != nullptr && layers->i64() >= 60 ? "Gemma-4-31B" : "Gemma-4-12B";
     }
-    // NVFP4 for a pack with routed experts or an NVFP4 MLP, else FP8
+    // the GGUF blocks the MLP is stored in (Q4_K for a Q4_K_M source)
     const char* community_quant(const core::Json& meta) const override {
-        const core::Json* kv = meta.get("gguf_kv");
-        if (kv != nullptr && kv->get("gemma4.expert_count") != nullptr) return "NVFP4";
         const core::Json* tensors = meta.get("tensors");
         const core::Json* up = tensors != nullptr ? tensors->get("blk.0.ffn_up.weight") : nullptr;
         const core::Json* type = up != nullptr ? up->get("type") : nullptr;
-        return type != nullptr && type->is_string() && type->s == "NVFP4_PLANES" ? "NVFP4" : "FP8";
+        return type != nullptr && type->is_string() ? type->s.c_str() : "GGUF";
     }
 
     // --kv: attention caches as fp16 (default) or fp8; --spec, --suffix-draft, --draft-log: the drafter's windows

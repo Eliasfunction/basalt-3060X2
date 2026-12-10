@@ -1,5 +1,5 @@
-// src/models/gemma4/pack.hpp - the Gemma 4 .basalt pack as the loader sees it: geometry from the meta's gguf_kv, the
-// tensor table, the experts layout (tools/convert/checkpoint_gemma4.py writes it).
+// src/models/gemma4/pack.hpp - the Gemma 4 .basalt pack as the loader sees it: the geometry from the meta's gguf_kv (the
+// source GGUF's llama.cpp keys, and the ones tools/convert/arch/gemma4.py derives) and the tensor table.
 #pragma once
 
 #include "basalt/core/model_file.hpp"
@@ -24,14 +24,10 @@ struct Geometry {
     int n_head = 0, n_kv_swa = 0, n_kv_full = 0, hd_swa = 0, hd_full = 0, window = 0;
     bool k_eq_v = false;
     float rms_eps = 1e-6f, rope_base = 1e6f, rope_base_swa = 1e4f, partial_rotary = 1.f, softcap = 0.f, embed_scale = 1.f;
-    int n_expert = 0, n_used = 0, n_ff_exp = 0;   ///< 0 experts: a dense model
-    int image_token = -1;
-    int image_cells = 0;                          ///< the rows a picture becomes at most (vision_config.default_output_length)
     int64_t context_length = 0;
     std::vector<bool> swa;                        ///< per layer: a sliding-window layer
     DrafterGeometry drafter;
 
-    bool moe() const { return n_expert > 0; }
     /// Layer l's attention shape: a window layer rotates every pair; a full layer the partial factor's share, and with
     /// k_eq_v keeps one cache.
     LayerShape shape(int l) const {
@@ -55,18 +51,10 @@ struct TensorRef {
     uint64_t bytes = 0;
 };
 
-struct ExpertLayer {
-    int gu_type = 0, d_type = 0;
-    uint64_t offset = 0, blob_bytes = 0;   ///< offset inside the experts section
-};
-
 struct Pack {
     core::ModelFile file;
     Geometry geo;
     std::map<std::string, TensorRef> tensors;
-    std::vector<ExpertLayer> experts;      ///< per layer (empty for a dense model)
-    core::FileRange experts_range;
-    core::FileRange vision;                ///< the vision/mmproj section (empty when the pack carries none)
 
     const TensorRef* find(const std::string& n) const {
         auto it = tensors.find(n);
@@ -75,7 +63,7 @@ struct Pack {
 };
 
 /// Opens the pack and fills `p`. False with `err` when it is not a Gemma 4 pack, is malformed or has a layout this engine
-/// does not run.
+/// does not run (routed experts: the 26B A4B is not ported to GGUF blocks).
 bool open_pack(const std::string& path, Pack& p, std::string& err);
 
 }  // namespace basalt::models::gemma4
