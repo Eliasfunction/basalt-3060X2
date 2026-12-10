@@ -85,24 +85,6 @@ def dialect_for(arch: str | None, template: str | None = None, protocol: str | N
     """The dialect of a model file's architecture; None (no file: the mock engine) is the plain chat-template one. Qwen4's
     and Qwen3.5's are both architecture qwen4exp: the pack's chat `protocol` (its metadata, CHAT_PROTOCOL_KEY)
     says Qwen4's, else the model's own chat `template` does by what it writes."""
-    if arch == "deepseek41":
-        from serve.models.deepseek41 import DeepSeek41
-        return DeepSeek41()
-    if arch == "gemma4":
-        from serve.models.gemma4 import Gemma4
-        return Gemma4()
-    if arch == "ernie55":
-        from serve.models.ernie55 import Ernie55
-        return Ernie55()
-    if arch in ("glm5next", "glm5-next"):
-        from serve.models.glm5next import Glm5Next
-        return Glm5Next()
-    if arch in ("hy4flash", "hy_v4_flash"):
-        from serve.models.hy4flash import Hy4Flash
-        return Hy4Flash()
-    if arch == "inkling2":
-        from serve.models.inkling2 import Inkling2
-        return Inkling2()
     if arch in ("qwen4exp", "qwen35", "qwen35moe", None):
         from serve.models.qwen import Qwen
         from serve.models.qwen4 import QWEN4_PROTOCOL, Qwen4, is_qwen4_template

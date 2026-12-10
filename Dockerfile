@@ -1,14 +1,13 @@
 # syntax=docker/dockerfile:1
 #
 # Container image for Basalt: the engine, the Python server and its venv on an
-# NVIDIA CUDA 13 runtime (configured for Ampere sm_86 / RTX 3060 12GB x2 by default).
+# NVIDIA CUDA 13 runtime (configured for Ada sm_89 / RTX 4090).
 #
 # Build from the repository root:
-#   docker build -t basalt:sm86 .
-#   docker build --build-arg CUDA_ARCH=120 -t basalt:sm120 .
+#   docker build -t basalt:sm89 .
 
 ARG CUDA_TAG=13.0.3
-ARG CUDA_ARCH=86
+ARG CUDA_ARCH=89
 ARG BASALT_MODELS=all
 
 # ------------------------------------------------------------------ build stage
