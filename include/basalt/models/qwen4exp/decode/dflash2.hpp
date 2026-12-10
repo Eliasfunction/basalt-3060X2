@@ -116,7 +116,7 @@ private:
 
     Dflash2Config c_;
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
-    int64_t draft_rows_ = 0;   // the head rows the drafts are drawn from (BASALT_DRAFT_VOCAB)
+    int64_t draft_rows_ = 0;   // the head rows the drafts are drawn from (the whole vocabulary)
     std::vector<void*> allocs_;
     uint8_t* w_ = nullptr;   // BF16 weights: the section's bytes on the device
     bool loaded_ = false;

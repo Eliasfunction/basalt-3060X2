@@ -599,14 +599,6 @@ int split_slot(void* stream) {
     slots.emplace(stream, k);
     return k;
 }
-// BASALT_HC8_SPLIT: 0 the three kernels, 1 the split read beside the norm kernel, 2 (default) the norm folded in
-int split_mode() {
-    static const int m = [] {
-        const char* e = std::getenv("BASALT_HC8_SPLIT");
-        return e != nullptr && (e[0] == '0' || e[0] == '1') ? e[0] - '0' : 2;
-    }();
-    return m;
-}
 
 }  // namespace
 
@@ -663,11 +655,11 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
     p.apply = a[0].apply; p.eps = a[0].eps;
     cudaStream_t st = (cudaStream_t) stream;
     const int nrows = p.lr + p.ninj;
-    const int mode = split_mode();
-    const int pool = mode > 0 && D % SW == 0 && D / SW <= kMaxSlices && nrows <= kMaxRows ? split_slot(stream) : -1;
+    // the split read on its slot pool, with the norm folded into it where the shape allows
+    const int pool = D % SW == 0 && D / SW <= kMaxSlices && nrows <= kMaxRows ? split_slot(stream) : -1;
     const dim3 dgrid((unsigned) (D / SW), (unsigned) ((nrows + RB - 1) / RB));
     const bool up2 = pool >= 0 && p.lr == UP2_LR && p.hc == 4;
-    if (up2 && mode == 2 && n_embd % SW == 0) {
+    if (up2 && n_embd % SW == 0) {
         p.up_apply = p.apply;
         hc8_down_norm_kernel<<<dgrid, DS_THREADS, 0, st>>>(p, pool);
     } else {

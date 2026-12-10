@@ -168,20 +168,6 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             }
         }
     }
-    // debugging aid: BASALT_QSA_DUMP=path appends each chunk's selection (qsa layer, p0, T, cap, then T x cap ids) for a
-    // comparison against another implementation's selected cells
-    if (const char* dump = std::getenv("BASALT_QSA_DUMP")) {
-        std::vector<int32_t> ids((size_t) (T * m.cap));
-        cudaStreamSynchronize((cudaStream_t) m.cs);
-        if (cudaMemcpy(ids.data(), m.sel_ids, ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess) {
-            if (FILE* f = std::fopen(dump, "ab")) {
-                const int64_t head[4] = {(int64_t) qsa_index, p0, (int64_t) T, (int64_t) m.cap};
-                std::fwrite(head, sizeof head, 1, f);
-                std::fwrite(ids.data(), sizeof(int32_t), ids.size(), f);
-                std::fclose(f);
-            }
-        }
-    }
     basalt::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
                                                  : core::qsa_attn_pools(st);
     pools.kv_fp4 = st.kv_fp4;

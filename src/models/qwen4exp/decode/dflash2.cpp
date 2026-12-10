@@ -428,17 +428,13 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
     if (sel_rows_ != n_vocab) { err = "dflash2: the selector's vocabulary is not the target's"; return false; }
     head_ = head;
     n_vocab_ = n_vocab;
-    {   // BASALT_DRAFT_VOCAB=K: the drafts come from the head's first K rows only (the BPE's most frequent tokens)
-        const char* e = std::getenv("BASALT_DRAFT_VOCAB");
-        const long long k = e != nullptr ? std::atoll(e) : 0;
-        draft_rows_ = k > 0 && k < n_vocab ? k : n_vocab;
-    }
+    draft_rows_ = n_vocab;
     bool ok = true;
     const int B = c_.block;
     screen_head_ = head->type() == kGgmlQ8_0 ? head->weights() : nullptr;
-    if (head->type() == 14 && kernels::q80_screen_supported((int) n_embd_) && draft_rows_ == n_vocab) {
-        const char* e = std::getenv("BASALT_DRAFT_SCREEN");   // a Q6_K head's drafts screened through a Q8_0 copy (0: off)
-        if (!(e != nullptr && e[0] == '0') && !q8_copy_of_q6k(head, n_vocab, err)) {   // no room: the exact head
+    if (head->type() == 14 && kernels::q80_screen_supported((int) n_embd_)) {
+        // a Q6_K head's drafts screened through a Q8_0 copy
+        if (!q8_copy_of_q6k(head, n_vocab, err)) {   // no room: the exact head
             basalt::log::warn("basalt generate", "%s; the drafts read the Q6_K head", err.c_str());
             err.clear();
             screen_head_ = nullptr;

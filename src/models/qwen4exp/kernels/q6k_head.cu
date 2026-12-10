@@ -693,16 +693,9 @@ void vscore_launch(const void* proxy, const void* x, float* y, int n_out, VScrat
 
 }  // namespace
 
-// n_in 2560 (10 blocks a row) and 2048 (8, Qwen4-35B-A3B; BASALT_Q6K_HEAD_2048=0 keeps native_mmvq there)
-bool head_2048_on() {
-    static const bool on = [] {
-        const char* e = std::getenv("BASALT_Q6K_HEAD_2048");
-        return !(e != nullptr && e[0] == '0');
-    }();
-    return on;
-}
+// n_in 2560 (10 blocks a row) and 2048 (8, Qwen4-35B-A3B)
 bool q6k_head_supported(int n_in, int ncols) {
-    return (n_in == BPR * QK || (n_in == 8 * QK && head_2048_on())) && ncols >= 1 && ncols <= 8;
+    return (n_in == BPR * QK || n_in == 8 * QK) && ncols >= 1 && ncols <= 8;
 }
 
 size_t q6k_head_top1_scratch_bytes() { return 4096 * 3 * sizeof(float) + 256; }
