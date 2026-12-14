@@ -42,25 +42,42 @@ inline int64_t root_boundary(const std::vector<int64_t>& ids, int64_t below, int
 }
 
 /// The checkpoints a batch slot keeps at admission, moved out of `checks`: the conversation's shortest (the system prompt,
-/// which other requests may share) and longest (its next turn).  Includes a checkpoint whose length equals `live.size()`,
-/// which is where `in_slot` admissions leave `live` when the turn checkpoint sits at `n - 1` before any decode step runs.
-/// Moved, not copied: a checkpoint is the model's whole running state, and the admission waits for its copy.
+/// which other requests may share), its longest (its next turn) and the longest of at most `msg_start` tokens (the
+/// start of the prompt's last message: a request that sends that message again changed goes on from there; -1: the
+/// longest short of the longest).  Includes a checkpoint whose length equals `live.size()`, which is where `in_slot`
+/// admissions leave `live` when the turn checkpoint sits at `n - 1` before any decode step runs.  Moved, not copied: a
+/// checkpoint is the model's whole running state, and the admission waits for its copy.  `out` gets them shortest first
+/// (a chain's root leads it).
 template <class Checkpoint, class IdsEqual>
 void select_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<int32_t>& live, IdsEqual ids_equal,
-                             std::vector<Checkpoint>& out) {
-    size_t best = checks.size(), root = checks.size();
+                             std::vector<Checkpoint>& out, int64_t msg_start = -1) {
+    const size_t none = checks.size();
+    std::vector<char> on_path(checks.size(), 0);
+    size_t best = none, root = none;
     for (size_t i = 0; i < checks.size(); ++i) {
         const Checkpoint& c = checks[i];
         if (!c.ids.empty() && c.ids.size() <= live.size() && ids_equal(c.ids.data(), c.ids.size(), live.data())) {
-            if (best == checks.size() || c.ids.size() > checks[best].ids.size()) best = i;
-            if (root == checks.size() || c.ids.size() < checks[root].ids.size()) root = i;
+            on_path[i] = 1;
+            if (best == none || c.ids.size() > checks[best].ids.size()) best = i;
+            if (root == none || c.ids.size() < checks[root].ids.size()) root = i;
         }
     }
-    if (best == checks.size()) return;
-    if (root != best) out.push_back(std::move(checks[root]));
-    out.push_back(std::move(checks[best]));
-    checks.erase(checks.begin() + (std::ptrdiff_t) std::max(root, best));   // the later one first: the earlier stays put
-    if (root != best) checks.erase(checks.begin() + (std::ptrdiff_t) std::min(root, best));
+    if (best == none) return;
+    // the longest on the path short of `best` (and of `msg_start` tokens or fewer), other than the root
+    const size_t cap = msg_start >= 0 ? (size_t) msg_start : checks[best].ids.size() - 1;
+    size_t below = none;
+    for (size_t i = 0; i < checks.size(); ++i)
+        if (on_path[i] && i != root && i != best && checks[i].ids.size() <= cap &&
+            checks[i].ids.size() < checks[best].ids.size() &&
+            (below == none || checks[i].ids.size() > checks[below].ids.size()))
+            below = i;
+    std::vector<size_t> kept;
+    if (root != best) kept.push_back(root);
+    if (below != none) kept.push_back(below);
+    kept.push_back(best);
+    for (const size_t k : kept) out.push_back(std::move(checks[k]));
+    std::sort(kept.begin(), kept.end());
+    for (size_t k = kept.size(); k > 0; --k) checks.erase(checks.begin() + (std::ptrdiff_t) kept[k - 1]);   // the later first
 }
 
 /// Moves an idle slot's checkpoints back into the solo chain without duplicating checkpoints already held there.

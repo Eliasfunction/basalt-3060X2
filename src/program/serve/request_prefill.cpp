@@ -1,4 +1,6 @@
 // src/program/serve/request_prefill.cpp - request read_prompt operations.
+#include <algorithm>
+
 #include "prompt_parts.hpp"
 #include "request.hpp"
 
@@ -90,6 +92,31 @@ Flow Request::read_prompt() {
         // at a picture's edge
         if (end > std::max(resume, root_at) && end < last) media_at = end;
     }
+    // The read also stops at the start of the prompt's last message (the turn boundary before `turn_at`): a client
+    // that sends that message again changed - edited, replaced after a stop, or with a partial reply put in before
+    // it - shares everything up to there with this prompt and reads only the message, instead of the conversation
+    // from the system prompt on (the running state cannot go back from the turn checkpoint).  Only when at least
+    // --prompt-cache-root tokens since the read's previous stop come before it: a shorter stretch is cheaper to read
+    // again than the extra part costs.
+    last_msg_start = -1;
+    if (runtime_.o.prompt_cache > 0 && runtime_.o.turn_token >= 0) {
+        // the reply's header is the last turn boundary (a --tail-role-token turn right before it goes with it); the
+        // message before it starts at the boundary below
+        int64_t head = -1;
+        for (int64_t i = turn_end - 1; i > 0; --i)
+            if (ids[(size_t) i] == runtime_.o.turn_token) { head = i; break; }
+        for (int64_t i = head - 1; i > 0; --i)
+            if (ids[(size_t) i] == runtime_.o.turn_token) {
+                if (runtime_.o.tail_role_token >= 0 && ids[(size_t) i + 1] == runtime_.o.tail_role_token) continue;
+                last_msg_start = i;
+                break;
+            }
+    }
+    last_msg_at = -1;
+    if (runtime_.o.prompt_cache_root > 0 && turn_at > last_msg_start && last_msg_start > 0) {
+        const int64_t floor = std::max({resume, root_at, media_at});
+        if (last_msg_start - floor >= runtime_.o.prompt_cache_root) last_msg_at = last_msg_start;
+    }
     limit_parts();
     at = read_from;
     // the last window of the last windowed part carries the last prompt token too: the first generated
@@ -97,7 +124,7 @@ Flow Request::read_prompt() {
     fold_p0 = n - 1;
     defer_read = -1;
     prompt_parts_begin();
-    for (const int64_t to : {root_at, media_at, turn_at, n - 1}) {
+    for (const int64_t to : {root_at, media_at, last_msg_at, turn_at, n - 1}) {
         if (to <= at) continue;
         const Flow flow = read_to(to);
         if (flow == Flow::quit) break;   // stopped while reading: the rest of the request runs, and ends as cancelled
