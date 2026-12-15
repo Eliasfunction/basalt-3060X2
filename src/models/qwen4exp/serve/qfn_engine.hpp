@@ -465,6 +465,12 @@ private:
     bool move_routed_below(int64_t first, const char* why, std::string& e,
                            const std::vector<serve_loans::LentEntry>* lent_out = nullptr);
     bool kv_drain(std::string& e);
+    // a prompt read in chunks beside the decoding slots holds its loan (the cache's last slots) between its chunks: what
+    // would drain the cache then waits for the read instead (--batch-read-chunk)
+    bool loan_out() const {
+        for (const PfPart& p : pf_parts) if (!p.lent.empty()) return true;
+        return false;
+    }
     bool shrink_tail(int64_t keep, const char* why, std::vector<int32_t>& off, std::string& e);
     int64_t loan_home_slots();
     bool graph_room(uint64_t bytes, std::string& e);

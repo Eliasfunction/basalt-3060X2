@@ -304,6 +304,12 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
     // (signed: below the reserve and the headroom the shrink frees the shortfall as well as the grow)
     int64_t room = (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20) - headroom;
     if (!shrink && add > room) { e.clear(); return false; }
+    // a chunked read beside the windows still holds its loan: the slot waits for room (refused, asked again next round)
+    if (add > room && xcache.segmented() && loan_out()) {
+        kv_short = true;
+        e = "elastic KV: waits for the prompt read beside the windows to give its loan back";
+        return false;
+    }
     // new cells map beside the work in flight; only a cache that gives its tail waits for it (the exchanges write the tail)
     if (add > room && xcache.segmented() && !kv_drain(e)) return false;
     if (add > room && xcache.segmented()) {
@@ -400,6 +406,7 @@ bool QfnEngine::graph_room(uint64_t bytes, std::string& e) {
     const int64_t room = std::max<int64_t>(0, (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20));
     const int64_t add = (int64_t) bytes;
     if (add <= room || !xcache.segmented()) return true;
+    if (loan_out()) { e = "batch window graphs: a prompt read beside the windows holds its loan"; return false; }
     if (!kv_drain(e)) return false;
     const auto t0 = Clock::now();
     const int64_t before = xcache.slots();
@@ -424,6 +431,7 @@ bool QfnEngine::kv_release(basalt::core::SessionState& s, int64_t cells, std::st
     cells = to_zero ? 0 : std::min<int64_t>(o.batch > 0 ? cells : std::max<int64_t>(cells, kv_floor), s.max_cells);
     if (basalt::core::session_kv_bytes_for(s, basalt::core::session_kv_cells(s)) <=
         basalt::core::session_kv_bytes_for(s, cells)) return true;
+    if (loan_out()) return true;   // given back by a later trim, once the chunked read beside the windows ends
     const auto t0 = Clock::now();
     if (!kv_drain(e)) return false;
     const int64_t before = xcache.slots(), had = basalt::core::session_kv_cells(s);
