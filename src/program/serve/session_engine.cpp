@@ -47,6 +47,8 @@ struct Block {
 
 class SessionRuntime final : public Runtime {
 public:
+    // a chunked prompt read is between its chunks (its loan out): a slot that waits for room waits for the read
+    bool between_chunks_ = false;
     SessionRuntime(CommonOptions& options, basalt::core::ModelFile& file, std::string& error, basalt::model::Started& started)
         : Runtime(options, file, error, started.model->desc().n_vocab, vocab_), model_(*started.model),
           sessions_(std::move(started.sessions)) {}
@@ -1320,6 +1322,10 @@ bool SessionRuntime::next_batch_window() {
         if (!waited) basalt::log::info("basalt serve", "KV pool: slot %d waits at %lld positions for room (%s)", b, (long long) sl.p,
                                        r.message.c_str());
     }
+    if (ready == 0 && newest >= 0 && between_chunks_) {   // the read gives its loan back at its end: the slots go on then
+        sched_note();
+        return true;
+    }
     if (ready == 0 && newest >= 0) {
         basalt::log::warn("basalt serve", "KV pool: every running slot waits for room; slot %d's request ends at %lld positions",
                           newest, (long long) bs[(size_t) newest].p);
@@ -1545,8 +1551,11 @@ Flow SessionRequest::read_to(int64_t to) {
                 // a shorter request waits (BYIELD): the read gives way at this chunk's end, its part kept in its slot
                 if (r.ok() && grid > 0 && at < text_end && yield_admission()) return Flow::quit;
                 if (r.ok() && at < text_end && !beside) {
-                    if (!prompt_decode_windows(start, [&] { return rt_.prompt_window_ready(); },
-                                               [&] { return rt_.next_batch_window(); })) return Flow::error;
+                    rt_.between_chunks_ = true;
+                    const bool windows_ok = prompt_decode_windows(start, [&] { return rt_.prompt_window_ready(); },
+                                                                  [&] { return rt_.next_batch_window(); });
+                    rt_.between_chunks_ = false;
+                    if (!windows_ok) return Flow::error;
                     if (!rt_.drain_split_pipeline()) return Flow::error;
                     if (runtime_.halted()) { cancelled = true; return Flow::quit; }
                     continue;   // the synchronized chunk already reported its progress
