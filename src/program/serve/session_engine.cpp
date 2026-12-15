@@ -1452,6 +1452,7 @@ Flow SessionRequest::read_to(int64_t to) {
         return prompt_yield_queue(runtime_.in_lines, yield_slot);
     };
     const auto park_prompt = [&](int64_t chunk_rows) {
+        runtime_.ckd_finish();   // a turn checkpoint's state may still be on its way to the host; the copy below reads it
         BSlot& sl = rt_.bs[(size_t) yield_slot];
         sl.ids.assign(ids32.begin(), ids32.begin() + at);
         sl.cached = true;
@@ -1659,6 +1660,7 @@ bool SessionRequest::yield_admission() {
         if (it == runtime_.in_lines.end()) return false;
         runtime_.in_lines.erase(it);
     }
+    runtime_.ckd_finish();   // as park_prompt: the checks copied below may still have a save landing in them
     BSlot& sb = runtime_.bs[(size_t) b];
     auto sfx = std::move(sb.sfx);
     sb = BSlot{};
