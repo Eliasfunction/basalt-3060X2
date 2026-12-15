@@ -56,13 +56,24 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
             err = "verify: slot " + std::to_string(slots[s]) + " runs past its context";
             return false;
         }
+    // a row count's graphs are captured by its first window, with room made for them first (they are never warmed). The
+    // room can send experts out of the cache, which turns the window from the zero-doorbell graph to the doorbell one: the
+    // graph is chosen again after it, the doorbell graph's room made in turn, and the choice made last (#1566)
+    // Each graph's room is made once: the second pass only acts when the choice turned to a graph the first did not make
+    // room for. When the cache cannot give more (or a chunked read beside the windows holds its loan) and no other row
+    // count has graphs to give up, the capture goes on and meets an out-of-memory itself (it gives up graphs there too).
+    uint64_t roomed = ~0ull;
+    const auto room_for = [&] {
+        refresh_ar();
+        if (!graph_room || (exec_bm_[bkey(R)] != nullptr && commit_bm_[R] != nullptr) || bkey(R) == roomed) return;
+        roomed = bkey(R);
+        if (graph_room(kBatchGraphBytes, err)) return;
+        err.clear();   // the cache cannot give more: a row count that has not run lately gives up its graphs instead
+        (void) evict_batch_graph(R);
+    };
+    room_for();
+    room_for();
     refresh_ar();
-    // a row count's graphs are captured by its first window, with room made for them first (they are never warmed)
-    if (graph_room && (exec_bm_[bkey(R)] == nullptr || commit_bm_[R] == nullptr) && !graph_room(kBatchGraphBytes, err)) {
-        // the cache cannot give more: a row count that has not run lately gives up its graphs instead
-        if (!evict_batch_graph(R)) return false;
-        err.clear();
-    }
     if (!capture_batch(R, err) || !capture_commit_batch(R, err)) return false;
     bm_used_[R] = ++bm_tick_;
     const Clock::time_point t0 = Clock::now();
