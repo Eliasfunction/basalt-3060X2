@@ -128,6 +128,10 @@ struct Options : CommonOptions {
     /// result) goes through the verify windows, S tokens at a time, instead of the batched prompt path (0 = always
     /// the batched path)
     int64_t short_read = 64;
+    /// --serve: while other slots decode, a new prompt is read in chunks of at most N tokens (on a grid of absolute
+    /// positions) and their decode windows run between the chunks, so they stall for one chunk, not the whole read.
+    /// 0 = the prompt is read at once and they wait for it; a prompt read with no slot decoding is read at once either way.
+    int64_t batch_read_chunk = 2048;
     /// The MTP's own window cap (0 = --spec): with --spec 6 --mtp-max-t 4 the long windows come from suffix matches.
     int mtp_max_t = 0;
     /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)

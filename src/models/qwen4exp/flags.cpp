@@ -79,6 +79,10 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         }
     }
     else if (a == "--short-read") o.short_read = std::max(0LL, std::atoll(args.next("--short-read")));
+    else if (a == "--batch-read-chunk") {
+        const long long v = std::atoll(args.next("--batch-read-chunk"));
+        o.batch_read_chunk = v <= 0 ? 0 : std::max(256LL, v);   // a chunk under 256 tokens costs more than the stall it saves
+    }
     else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
     else if (a == "--drafter") {
         o.drafter = args.next("--drafter");

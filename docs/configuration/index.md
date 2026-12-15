@@ -148,6 +148,7 @@ a context VRAM holds whole is the same as with the copy made at start.
 | `prefill` | engine | `auto`, `auto:N` (N = 8192, 16384 or 32768), or tokens | `auto` | Flash-Next only. Prompt chunk size. |
 | `prefill-cpu-share` | engine | 0 to 1 | 0.6 | Flash-Next only. Share of streamed prompt experts the CPU computes. Fixed, so output is the same run to run. |
 | `short-read` | engine | tokens | 64 (`0` = off) | Flash-Next only. A fresh part of at most N tokens is read through decode windows. |
+| `batch-read-chunk` | engine | tokens | 2048 (`0` = off) | Flash-Next only. While other slots decode, a new prompt is read in chunks of at most N tokens with their decode windows between the chunks, so they stall for one chunk instead of the whole read. A read with no slot decoding is not cut. |
 | `no-prompt-skip` | engine | switch | off | DeepSeek only. Run every row through every layer. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip) |
 
 ## Drafting

@@ -15,7 +15,12 @@ public:
     basalt::model::Result decode_window(const basalt::model::DecodeRequest& r) override;
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest& r) override;
     void end_prompt() override;
-    int prefill_window_rows() const override { return 0; }
+    // Beside decoding slots a prompt is read in --batch-read-chunk chunks on the serving thread, their windows between the
+    // chunks (never on a worker thread beside them: the loan, the residency table and the drafter belong to the serving
+    // thread).  Alone it is read at once, as with the chunking off, so a lone request reads exactly as before.
+    int prefill_window_rows() const override { return (int) e_.o.batch_read_chunk; }
+    int prefill_alone_rows() const override { return 0; }
+    int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
     basalt::model::Result prepare() override { return {}; }
     int batch_rows() const override;
     int round_rows(int slots) const override;
