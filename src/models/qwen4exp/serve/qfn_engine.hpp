@@ -8,6 +8,7 @@
 #include "../../../program/cli/tokens.hpp"
 #include "loans.hpp"
 #include "loan_moves.hpp"
+#include "reading_claims.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/program/community_row.hpp"
 #include "basalt/core/logit_bias.hpp"
@@ -497,7 +498,7 @@ private:
     basalt::core::SessionState* solo_bound_ = nullptr;
     int solo_b_ = -1;
     int solo_set_b_ = -1;        ///< the slot the slots' one set of solo graphs points at (-1: none captured yet)
-    bool read_others_ = false;   ///< the prompt read now is a slot's while other slots decode: its windows are batch windows
+    std::atomic<bool> read_others_{false};   ///< the prompt read now is a slot's while other slots decode: its windows are batch windows
     bool solo_off_ = false;
     basalt::model::Result solo_kept(int keep);
     basalt::model::Result solo_draft(int32_t anchor, int64_t pos, int n);
@@ -550,7 +551,7 @@ private:
     std::vector<basalt::model::ModelSession::CardExperts> cards_experts();
     std::string info_words();
     std::vector<int64_t> read_ids_{};   ///< the prompt being read (the PLE warm-up thread reads it)
-    std::set<int> reading_{};          ///< the slots whose prompt read is open
+    ReadingClaims reading_claims{};    ///< the slots whose prompt read is open (claimed at a read's entry, under a lock)
     bool regrow_due_ = false;          ///< the cells gave room back that the expert cache has not mapped again
     Clock::time_point last_window_end_{};
     double bt_gap{}, bt_up{};
